@@ -631,16 +631,19 @@ def test_an_angle_dimension_is_written_in_radians():
 def _tool_delegations():
     """Every MCP tool as (tool name, its parameter names, the _call arguments).
 
-    Parsed from the source rather than imported: importing the server module
-    would start a COM worker thread, which this pure layer must not need.
+    Parsed from each tool function's source rather than importing the server
+    module: that would start a COM worker thread, which this pure layer must not
+    need. Importing the registry only imports the tool modules.
     """
     import ast
-    import pathlib
+    import inspect
 
-    source = pathlib.Path("src/solidworks_mcp/server.py").read_text(encoding="utf-8")
-    for node in ast.parse(source).body:
-        if not isinstance(node, ast.AsyncFunctionDef) or not node.decorator_list:
-            continue
+    from solidworks_mcp import registry
+
+    registry.load()
+    for entry in registry.registered():
+        source = inspect.getsource(entry.fn)
+        node = ast.parse(source).body[0]
         call = next(n for n in ast.walk(node)
                     if isinstance(n, ast.Call)
                     and getattr(n.func, "id", None) in ("_call", "_call_without_solidworks"))

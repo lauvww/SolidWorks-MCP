@@ -44,9 +44,9 @@ _REQUESTS = [
 
 
 def _declared_tools():
-    source = pathlib.Path("src/solidworks_mcp/server.py").read_text(encoding="utf-8")
-    return sorted(node.name for node in ast.parse(source).body
-                  if isinstance(node, ast.AsyncFunctionDef) and node.decorator_list)
+    from solidworks_mcp import registry
+    registry.load()
+    return sorted(entry.name for entry in registry.registered())
 
 
 def _exchange(requests, last_id, timeout=60):
