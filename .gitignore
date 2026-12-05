@@ -27,3 +27,6 @@ Thumbs.db
 
 # uv cache for this checkout (kept off C:)
 .uv-cache/
+
+# local uv + Python toolchain (kept in this checkout, not in git)
+.tools/
