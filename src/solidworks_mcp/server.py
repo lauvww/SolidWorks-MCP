@@ -28,6 +28,7 @@ Conventions
 - Other orientations: add_plane (an offset, or turned about x/y/z) and build on it with add_extruded_profile_on_plane or cut_profile_through_plane.
 - In a part a person drew, their sketches and planes work by name: read_sketch, extrude_sketch, cut_sketch; plane='Plane1' in add_mirror and cut_profile_through_plane.
 - A shared dimension or a symmetric/collinear relation tying two sides of a sketch: list_sketch_relations, delete what ties them with delete_sketch_relations, then add_sketch_dimension the side that must differ; never stack a cut to imitate the shape.
+- A sketch's entities can be edited too: add_sketch_relation (put a relation back), convert_sketch_entities, offset_sketch_entities, trim_sketch_entities, delete_sketch_entities, and add_sketch_entity_dimension (radius/diameter/angle).
 - Flowing outlines (an S-bend, a hub running into a beam): add_sketch with lines, tangent arcs and splines, then extrude_sketch / cut_sketch.
 - A joint: concentric mate (cylinders by list_faces index, '#5') + coincident + angle mate; the angle mate's dimension turns it (set_dimension, check_motion).
 
@@ -812,6 +813,96 @@ async def list_sketch_relations(sketch: str) -> dict:
     making the document active.
     """
     return await _call(_session.list_sketch_relations, sketch)
+
+
+@mcp.tool()
+async def add_sketch_relation(sketch: str, relation: str, entities: list) -> dict:
+    """Add a relation between entities of an existing sketch.
+
+    entities: segment indices in read_sketch order, model points [x, y, z], or
+    'origin' (mixed freely). relation: 'coincident', 'collinear', 'parallel',
+    'perpendicular', 'tangent', 'concentric', 'equal', 'midpoint', 'symmetric'
+    (two entities and, third, the line they mirror about), 'horizontal',
+    'vertical' (one line, or two points), 'fixed' or 'merge-points'. SolidWorks
+    refusing the relation is an error with the reason, and one that would
+    over-define the sketch is removed again. Returns the entities it now holds
+    and whether the sketch is fully defined.
+    """
+    return await _call(_session.add_sketch_relation, sketch, relation, entities)
+
+
+@mcp.tool()
+async def convert_sketch_entities(sketch: str, edges: str = "all", chain: bool = False) -> dict:
+    """Convert model edges into an existing sketch (Convert Entities).
+
+    edges takes the same selectors as add_fillet: 'all', an axis 'x'/'y'/'z',
+    a face outline like '+z:outline', a feature's edges 'feature:Boss', or
+    indices like '2,5' from list_edges. The edges are projected onto the
+    sketch's plane as on-edge entities that follow the body when it changes;
+    chain carries the conversion along tangent edges. Returns how many
+    segments were added. Dimension them afterwards, or they stay as they are.
+    """
+    return await _call(_session.convert_sketch_entities, sketch, edges, chain)
+
+
+@mcp.tool()
+async def offset_sketch_entities(sketch: str, segments: list, distance_mm: float,
+                                 both_directions: bool = False, chain: bool = True,
+                                 construction: bool = False) -> dict:
+    """Offset sketch segments by a distance (Offset Entities).
+
+    segments: read_sketch indices. chain offsets the connected chain with them,
+    so an outline keeps its shape at the new distance (a wall thickness);
+    both_directions offsets both ways; construction makes the copies
+    construction geometry. A positive distance offsets to one side, a negative
+    one to the other; if the result is on the wrong side, undo it and use the
+    other sign. Returns how many segments were added.
+    """
+    return await _call(_session.offset_sketch_entities, sketch, segments, distance_mm,
+                       both_directions, chain, construction)
+
+
+@mcp.tool()
+async def trim_sketch_entities(sketch: str, segment: int, at_mm: list,
+                               mode: str = "closest") -> dict:
+    """Trim a sketch segment at a point, removing the piece the point lies on.
+
+    segment is the read_sketch index of the segment to trim; at_mm is a model
+    point [x, y, z] on the piece to cut away. The segment is trimmed to its
+    nearest intersection, as Trim to Closest does: cut an overhanging line back
+    to a crossing one, or open an outline at a corner. Only 'closest' is
+    supported. Returns the segments before and after, so the change is visible.
+    """
+    return await _call(_session.trim_sketch_entities, sketch, segment, at_mm, mode)
+
+
+@mcp.tool()
+async def delete_sketch_entities(sketch: str, segments: list) -> dict:
+    """Delete sketch segments (lines, arcs, circles, splines) by read_sketch index.
+
+    The relations and dimensions on them go with them, so the sketch may become
+    under-defined; a closed profile that loses a side stops being closed. For
+    undoing a whole step, delete_feature is safer. Returns how many segments
+    were removed and how many remain.
+    """
+    return await _call(_session.delete_sketch_entities, sketch, segments)
+
+
+@mcp.tool()
+async def add_sketch_entity_dimension(sketch: str, segments: list, kind: str = "diameter",
+                                      value: float | None = None, role: str | None = None,
+                                      at_mm: list | None = None) -> dict:
+    """Dimension an arc, a circle or the angle between two lines.
+
+    kind 'radius'/'diameter' takes one segment (an arc; a diameter needs a full
+    circle); 'angle' takes two line segments. at_mm (a model point) says which
+    of the angles the dimension text sits in (default: between the lines).
+    value drives it -- mm for a radius/diameter, degrees (below 360) for an
+    angle. Returns the dimension's name (for set_dimension) and the measured
+    value; a dimension that would over-define the sketch is removed again.
+    """
+    return await _call(_session.add_sketch_entity_dimension, sketch, segments, kind, value,
+                       role, at_mm)
 
 
 @mcp.tool()

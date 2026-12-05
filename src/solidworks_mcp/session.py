@@ -52,7 +52,22 @@ from .constants import (
     SW_COMPONENT_LIGHTWEIGHT_STATES,
     SW_COMPONENT_SUPPRESSED,
     SW_CONSTRAINED_CORNER_KEEP,
+    SW_CONSTRAINT_COINCIDENT,
+    SW_CONSTRAINT_COLINEAR,
+    SW_CONSTRAINT_CONCENTRIC,
+    SW_CONSTRAINT_EQUAL,
+    SW_CONSTRAINT_FIXED,
+    SW_CONSTRAINT_HORIZONTAL,
+    SW_CONSTRAINT_HORIZONTAL_POINTS,
+    SW_CONSTRAINT_MERGE_POINTS,
+    SW_CONSTRAINT_MIDPOINT,
+    SW_CONSTRAINT_PARALLEL,
+    SW_CONSTRAINT_PERPENDICULAR,
     SW_CONSTRAINT_RADIUS,
+    SW_CONSTRAINT_SYMMETRIC,
+    SW_CONSTRAINT_TANGENT,
+    SW_CONSTRAINT_VERTICAL,
+    SW_CONSTRAINT_VERTICAL_POINTS,
     SW_COSMETIC_THREAD_WITH_CALLOUT,
     SW_DELETE_ABSORBED,
     SW_DELETE_CHILDREN,
@@ -4742,8 +4757,13 @@ class SolidWorksSession:
                 return candidate
         return None
 
+    def _sketch_segment_entries(self, sketch, to_model) -> list:
+        """(dispatch, _segment_entry geometry) for each segment, in read_sketch order."""
+        return [(segment, self._segment_entry(segment, to_model))
+                for segment in sketch.GetSketchSegments() or ()]
+
     def _sketch_segments_model(self, sketch, to_model) -> list:
-        return [self._segment_entry(segment, to_model) for segment in sketch.GetSketchSegments() or ()]
+        return [entry for _, entry in self._sketch_segment_entries(sketch, to_model)]
 
     @staticmethod
     def _segment_index(segments: list, start: list, end: list):
@@ -5038,6 +5058,415 @@ class SolidWorksSession:
                     "at_mm": at_after, "rebuilt": rebuilt,
                     "fully_defined": status == SW_FULLY_CONSTRAINED,
                     "status": SKETCH_STATUSES.get(status, f"status {status}")}
+
+    # --- sketch entities: constrain, convert, offset, trim, delete, dimension ----
+    #
+    # A person's sketch is not just lines: entities carry relations, converted
+    # edges follow the body, offsets keep a wall thickness, and a shape is edited
+    # by trimming and re-dimensioning it. These tools work on the sketch itself,
+    # so the feature tree stays the shape's history rather than a pile of patches.
+
+    _SKETCH_RELATIONS = {
+        "coincident": (SW_CONSTRAINT_COINCIDENT, 2, 2),
+        "collinear": (SW_CONSTRAINT_COLINEAR, 2, None),
+        "parallel": (SW_CONSTRAINT_PARALLEL, 2, 2),
+        "perpendicular": (SW_CONSTRAINT_PERPENDICULAR, 2, 2),
+        "tangent": (SW_CONSTRAINT_TANGENT, 2, None),
+        "concentric": (SW_CONSTRAINT_CONCENTRIC, 2, 2),
+        "equal": (SW_CONSTRAINT_EQUAL, 2, None),
+        "midpoint": (SW_CONSTRAINT_MIDPOINT, 2, 2),
+        "symmetric": (SW_CONSTRAINT_SYMMETRIC, 3, 3),
+        "horizontal": (SW_CONSTRAINT_HORIZONTAL, 1, 2),
+        "vertical": (SW_CONSTRAINT_VERTICAL, 1, 2),
+        "fixed": (SW_CONSTRAINT_FIXED, 1, 1),
+        "merge-points": (SW_CONSTRAINT_MERGE_POINTS, 2, 2),
+    }
+
+    def _sketch_entity(self, sketch, to_model, segments, selector, label: str) -> tuple:
+        """(dispatch, 'segment'|'point', segment type, entry) for one entity selector.
+
+        A selector is a segment index (read_sketch order), a model point
+        [x, y, z] or [x, y], or 'origin'.
+        """
+        if isinstance(selector, bool):
+            raise SolidWorksError(f"{label} must be a segment index, a point [x, y, z] or 'origin'.")
+        if isinstance(selector, int):
+            if not 0 <= selector < len(segments):
+                raise SolidWorksError(
+                    f"{label} {selector} is not a segment of this sketch (0..{len(segments) - 1}); "
+                    "read_sketch lists them in that order.")
+            dispatch, entry = segments[selector]
+            segment = binding.wrap(dispatch, self._mod.ISketchSegment)
+            return dispatch, "segment", int(segment.GetType()), entry
+        if isinstance(selector, str) and selector.strip().lower() == "origin":
+            return self._origin_point(), "point", None, {"kind": "point", "at_mm": [0.0, 0.0, 0.0]}
+        if isinstance(selector, (list, tuple)):
+            point, at = self._sketch_point_at(sketch, to_model, selector, label)
+            return point, "point", None, {"kind": "point", "at_mm": at}
+        raise SolidWorksError(f"{label} must be a segment index (read_sketch), a point [x, y, z] or "
+                              f"'origin' (got {selector!r}).")
+
+    @staticmethod
+    def _segment_indices(segments, count: int) -> list:
+        """The 0-based segment index list a caller gave, checked."""
+        if isinstance(segments, int) and not isinstance(segments, bool):
+            segments = [segments]
+        if not segments:
+            raise SolidWorksError("Give at least one segment index (read_sketch lists them, starting at 0).")
+        indices = []
+        for value in segments:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise SolidWorksError(f"Segment indices are whole numbers (got {value!r}).")
+            if not 0 <= value < count:
+                raise SolidWorksError(f"Segment {value} is not in this sketch (0..{count - 1}); read_sketch "
+                                      "lists them in that order.")
+            if value in indices:
+                raise SolidWorksError(f"Segment {value} is given twice; give each once.")
+            indices.append(value)
+        return indices
+
+    @staticmethod
+    def _entity_array(objects):
+        """The SAFEARRAY of dispatch pointers AddRelation expects."""
+        return win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_DISPATCH,
+                                       [obj._oleobj_ for obj in objects])
+
+    @classmethod
+    def _relation_kind(cls, name: str, resolved: list) -> int:
+        """The swConstraintType_e to add, checking what each relation accepts."""
+        kinds = [item[1] for item in resolved]
+        types = [item[2] for item in resolved]
+
+        def need(condition: bool, why: str) -> None:
+            if not condition:
+                raise SolidWorksError(f"A {name} relation {why}.")
+
+        if name in ("horizontal", "vertical"):
+            if len(resolved) == 1:
+                need(kinds[0] == "segment" and types[0] == SW_SKETCH_LINE,
+                     "takes one line, or two points")
+                return cls._SKETCH_RELATIONS[name][0]
+            need(all(kind == "point" for kind in kinds), "takes one line, or two points")
+            return (SW_CONSTRAINT_HORIZONTAL_POINTS if name == "horizontal"
+                    else SW_CONSTRAINT_VERTICAL_POINTS)
+        if name == "symmetric":
+            need(kinds[2] == "segment" and types[2] == SW_SKETCH_LINE,
+                 "takes two entities and, third, the line they mirror about")
+        elif name == "midpoint":
+            need(sorted(kinds) == ["point", "segment"], "takes one point and one line")
+        elif name == "merge-points":
+            need(all(kind == "point" for kind in kinds), "takes two points")
+        elif name == "concentric":
+            need(all(kind == SW_SKETCH_ARC for kind in types), "takes two arcs or circles")
+        elif name in ("parallel", "perpendicular", "collinear"):
+            need(all(kind == SW_SKETCH_LINE for kind in types), "takes lines")
+        return cls._SKETCH_RELATIONS[name][0]
+
+    def add_sketch_relation(self, sketch: str, relation: str, entities: list) -> dict:
+        """Add a relation between entities of an existing sketch.
+
+        entities: a list of segment indices (read_sketch order), model points
+        [x, y, z], or 'origin'. relation: coincident, collinear, parallel,
+        perpendicular, tangent, concentric, equal, midpoint, symmetric (two
+        entities and the line they mirror about), horizontal, vertical, fixed or
+        merge-points. A relation SolidWorks refuses is an error, not a silent
+        no-op; one that would over-define the sketch is removed again.
+        """
+        name = str(relation or "").strip().lower().replace("_", "-")
+        if name not in self._SKETCH_RELATIONS:
+            raise SolidWorksError(f"Unknown relation '{relation}'. Use one of: "
+                                  f"{', '.join(sorted(self._SKETCH_RELATIONS))}.")
+        if not isinstance(entities, (list, tuple)) or not entities:
+            raise SolidWorksError("entities must be a list: segment indices, [x, y, z] points, or 'origin'.")
+        minimum, maximum = self._SKETCH_RELATIONS[name][1:]
+        if len(entities) < minimum or (maximum is not None and len(entities) > maximum):
+            wanted = (f"at least {minimum}" if maximum is None
+                      else f"{minimum}" if minimum == maximum else f"{minimum} or {maximum}")
+            raise SolidWorksError(f"A {name} relation takes {wanted} entities (got {len(entities)}).")
+        feature = self._sketch_by_name(sketch)
+        with self._editing_sketch(feature) as (shape, manager):
+            status_before = shape.GetConstrainedStatus()
+            to_model, _ = self._sketch_transforms(shape)
+            segments = self._sketch_segment_entries(shape, to_model)
+            resolved = [self._sketch_entity(shape, to_model, segments, selector, f"entities[{index}]")
+                        for index, selector in enumerate(entities)]
+            kind = self._relation_kind(name, resolved)
+            self._model.ClearSelection2(True)
+            created = manager.AddRelation(self._entity_array([item[0] for item in resolved]), kind)
+            if created is None:
+                raise SolidWorksError(
+                    f"SolidWorks refused a {name} relation between {len(resolved)} entities. The sketch may "
+                    "already be over defined, or these entities do not allow it; list_sketch_relations shows "
+                    "what already holds them.")
+            self._model.ForceRebuild3(False)
+            status = shape.GetConstrainedStatus()
+            if status == SW_OVER_DEFINED and status_before != SW_OVER_DEFINED:
+                manager.DeleteRelation(created)
+                raise SolidWorksError(f"A {name} relation between those entities would over define the "
+                                      "sketch; it was removed.")
+        return {"ok": True, "sketch": feature.Name, "relation": name,
+                "entities": [item[3] for item in resolved],
+                "fully_defined": status == SW_FULLY_CONSTRAINED,
+                "status": SKETCH_STATUSES.get(status, f"status {status}")}
+
+    def convert_sketch_entities(self, sketch: str, edges: str = "all", chain: bool = False) -> dict:
+        """Convert model edges into an existing sketch (Convert Entities), as on-edge
+        entities that follow the body: select edges with the same selectors as
+        add_fillet ('+z:outline', 'x'/'y'/'z', 'feature:Boss', indices), project them
+        onto the sketch plane. chain carries the conversion along tangent edges.
+        """
+        feature = self._sketch_by_name(sketch)
+        body = self._solid_body()
+        with self._editing_sketch(feature) as (shape, _):
+            before = len(shape.GetSketchSegments() or ())
+            selected = self._select_edges(body, edges)
+            if selected == 0:
+                raise SolidWorksError(f"No edge of the part matches '{edges}'.")
+            sketcher = binding.wrap(self._model.SketchManager, self._mod.ISketchManager)
+            sketcher.SketchUseEdge2(bool(chain))
+            segments = list(shape.GetSketchSegments() or ())
+            status = shape.GetConstrainedStatus()
+        added = len(segments) - before
+        if added <= 0:
+            raise SolidWorksError(f"SolidWorks converted no edge of '{edges}' into '{feature.Name}': is the "
+                                  "sketch on a plane the edges can be projected onto?")
+        return {"ok": True, "sketch": feature.Name, "edges_selected": selected, "segments_added": added,
+                "segments": len(segments), "fully_defined": status == SW_FULLY_CONSTRAINED,
+                "status": SKETCH_STATUSES.get(status, f"status {status}")}
+
+    def offset_sketch_entities(self, sketch: str, segments: list, distance_mm: float,
+                               both_directions: bool = False, chain: bool = True,
+                               construction: bool = False) -> dict:
+        """Offset sketch segments by a distance (Offset Entities).
+
+        segments: read_sketch indices; chain offsets the connected chain with
+        them. A positive distance offsets to one side, a negative one to the
+        other (reverse it if the first result is on the wrong side); both_directions
+        offsets both ways. construction makes the copies construction geometry.
+        """
+        if not isinstance(distance_mm, (int, float)) or distance_mm == 0:
+            raise SolidWorksError(f"distance_mm must be a non-zero number (got {distance_mm!r}).")
+        feature = self._sketch_by_name(sketch)
+        with self._editing_sketch(feature) as (shape, _):
+            to_model, _ = self._sketch_transforms(shape)
+            entries = self._sketch_segment_entries(shape, to_model)
+            indices = self._segment_indices(segments, len(entries))
+            self._model.ClearSelection2(True)
+            for index in indices:
+                binding.wrap(entries[index][0], self._mod.ISketchSegment).Select4(True, None)
+            sketcher = binding.wrap(self._model.SketchManager, self._mod.ISketchManager)
+            sketcher.SketchOffset2(mm_to_m(distance_mm), bool(both_directions), bool(chain), False,
+                                   bool(construction), False)
+            count = len(shape.GetSketchSegments() or ())
+            status = shape.GetConstrainedStatus()
+        added = count - len(entries)
+        if added <= 0:
+            raise SolidWorksError(
+                f"SolidWorks offset no segment of '{feature.Name}' by {distance_mm:g} mm. A closed profile "
+                "offset inward past its centre, or a chain that is not connected, cannot be offset.")
+        return {"ok": True, "sketch": feature.Name, "segments_offset": len(indices), "segments_added": added,
+                "segments": count, "fully_defined": status == SW_FULLY_CONSTRAINED,
+                "status": SKETCH_STATUSES.get(status, f"status {status}")}
+
+    def trim_sketch_entities(self, sketch: str, segment: int, at_mm: list,
+                             mode: str = "closest") -> dict:
+        """Trim a sketch segment at a point, removing the piece the point lies on.
+
+        segment is the read_sketch index of the segment to trim; at_mm is a model
+        point [x, y, z] on the piece to cut away. The segment is trimmed to its
+        nearest intersection, as Trim to Closest does: cut an overhanging line
+        back to a crossing one, or open a closed outline at a corner. Only
+        'closest' is supported.
+        """
+        if str(mode).strip().lower() != "closest":
+            raise SolidWorksError("mode must be 'closest': give the point on the piece to cut away.")
+        if not isinstance(at_mm, (list, tuple)) or len(at_mm) != 3:
+            raise SolidWorksError("at_mm must be [x, y, z] in model mm, a point on the piece to remove.")
+        feature = self._sketch_by_name(sketch)
+        with self._editing_sketch(feature) as (shape, _):
+            to_model, _ = self._sketch_transforms(shape)
+            entries = self._sketch_segment_entries(shape, to_model)
+            index = self._segment_indices(segment, len(entries))[0]
+            dispatch, _ = entries[index]
+            binding.wrap(dispatch, self._mod.ISketchSegment).Select4(True, None)
+            u, v, _ = self._sketch_coords(shape, *(mm_to_m(value) for value in at_mm))
+            before = [entry for _, entry in entries]
+            sketcher = binding.wrap(self._model.SketchManager, self._mod.ISketchManager)
+            sketcher.SketchTrim(0, u, v, 0.0)
+            after = [self._segment_entry(segment_dispatch, to_model)
+                     for segment_dispatch in shape.GetSketchSegments() or ()]
+            status = shape.GetConstrainedStatus()
+        if after == before:
+            raise SolidWorksError(
+                f"Nothing was trimmed: {at_mm} mm is not on segment {index} of '{feature.Name}', or it has "
+                "no intersection to trim to. read_sketch gives the segment's ends; give a point inside the "
+                "piece to remove.")
+        return {"ok": True, "sketch": feature.Name, "segment": index,
+                "segments_before": len(before), "segments_after": len(after),
+                "segments": after, "fully_defined": status == SW_FULLY_CONSTRAINED,
+                "status": SKETCH_STATUSES.get(status, f"status {status}")}
+
+    def delete_sketch_entities(self, sketch: str, segments: list) -> dict:
+        """Delete sketch segments (lines, arcs, circles, splines) by read_sketch index.
+
+        Deleting a segment removes the relations and dimensions on it with it, so
+        the sketch may become under-defined; list_sketch_relations shows what is
+        left. A closed profile that loses a side stops being closed.
+        """
+        feature = self._sketch_by_name(sketch)
+        with self._editing_sketch(feature) as (shape, _):
+            to_model, _ = self._sketch_transforms(shape)
+            entries = self._sketch_segment_entries(shape, to_model)
+            indices = self._segment_indices(segments, len(entries))
+            self._model.ClearSelection2(True)
+            for index in indices:
+                binding.wrap(entries[index][0], self._mod.ISketchSegment).Select4(True, None)
+            before = len(entries)
+            self._model.EditDelete()
+            count = len(shape.GetSketchSegments() or ())
+            status = shape.GetConstrainedStatus()
+        removed = before - count
+        if removed <= 0:
+            raise SolidWorksError(f"SolidWorks deleted no segment of '{feature.Name}'.")
+        return {"ok": True, "sketch": feature.Name, "removed": removed, "segments": count,
+                "fully_defined": status == SW_FULLY_CONSTRAINED,
+                "status": SKETCH_STATUSES.get(status, f"status {status}")}
+
+    def _sketch_line_midpoint_uv(self, lines) -> tuple:
+        """The middle between the midpoints of some lines, in sketch metres."""
+        midpoints = []
+        for dispatch in lines:
+            line = binding.wrap(dispatch, self._mod.ISketchLine)
+            start = binding.wrap(line.GetStartPoint2(), self._mod.ISketchPoint)
+            end = binding.wrap(line.GetEndPoint2(), self._mod.ISketchPoint)
+            midpoints.append(((start.X + end.X) / 2, (start.Y + end.Y) / 2))
+        return (sum(point[0] for point in midpoints) / len(midpoints),
+                sum(point[1] for point in midpoints) / len(midpoints))
+
+    def add_sketch_entity_dimension(self, sketch: str, segments: list, kind: str = "diameter",
+                                    value: float | None = None, role: str | None = None,
+                                    at_mm: list | None = None) -> dict:
+        """Dimension an arc, a circle or the angle between two lines in a sketch.
+
+        kind 'radius'/'diameter' takes one segment (an arc or circle; a diameter
+        needs a full circle); 'angle' takes two line segments, and at_mm (a model
+        point) says which of the angles the dimension text sits in (default:
+        between the two lines). value drives it -- mm for a radius/diameter,
+        degrees for an angle. Returns the dimension's name (for set_dimension)
+        and the measured value; a redundant dimension is removed again.
+        """
+        kind = str(kind).strip().lower()
+        if kind not in ("radius", "diameter", "angle"):
+            raise SolidWorksError(f"kind must be 'radius', 'diameter' or 'angle' (got {kind!r}).")
+        if value is not None and (not isinstance(value, (int, float)) or value <= 0):
+            raise SolidWorksError(f"value must be > 0 (got {value!r}).")
+        if kind == "angle" and value is not None and value >= 360:
+            raise SolidWorksError(f"an angle takes degrees below 360 (got {value:g}).")
+        feature = self._sketch_by_name(sketch)
+        before_dimensions = {entry["name"] for entry in self._dimension_entries(feature)}
+        with self._editing_sketch(feature) as (shape, _):
+            status_before = shape.GetConstrainedStatus()
+            to_model, _ = self._sketch_transforms(shape)
+            entries = self._sketch_segment_entries(shape, to_model)
+            indices = self._segment_indices(segments, len(entries))
+            self._model.ClearSelection2(True)
+            measured = None
+            centre_mm = None
+            if kind == "angle":
+                if len(indices) != 2:
+                    raise SolidWorksError(f"an angle dimension takes two line segments (got {len(indices)}).")
+                lines = []
+                for index in indices:
+                    dispatch, _ = entries[index]
+                    segment = binding.wrap(dispatch, self._mod.ISketchSegment)
+                    if int(segment.GetType()) != SW_SKETCH_LINE:
+                        raise SolidWorksError(f"segment {index} is not a line; an angle dimension takes two lines.")
+                    segment.Select4(True, None)
+                    lines.append(dispatch)
+                if at_mm is None:
+                    u, v = self._sketch_line_midpoint_uv(lines)
+                else:
+                    if not isinstance(at_mm, (list, tuple)) or len(at_mm) != 3:
+                        raise SolidWorksError("at_mm must be [x, y, z] in model mm.")
+                    u, v, _ = self._sketch_coords(shape, *(mm_to_m(c) for c in at_mm))
+                display = self._model.AddDimension2(u, v, 0.0)
+                if display is None:
+                    raise SolidWorksError(
+                        "SolidWorks refused an angle dimension between those lines: they are parallel, or "
+                        "the sketch is already over defined there.")
+                dimension = binding.wrap(binding.wrap(display, self._mod.IDisplayDimension).GetDimension2(0),
+                                         self._mod.IDimension)
+                if binding.wrap(display, self._mod.IDisplayDimension).GetType() != SW_ANGULAR_DIMENSION:
+                    name = dimension.GetNameForSelection()
+                    self._delete_dimension_relation(shape, name)
+                    raise SolidWorksError("Those two segments made a distance dimension, not an angle; "
+                                          "give two lines that meet, or are not parallel.")
+            else:
+                if len(indices) != 1:
+                    raise SolidWorksError(f"a {kind} dimension takes one segment (got {len(indices)}).")
+                index = indices[0]
+                dispatch, _ = entries[index]
+                segment = binding.wrap(dispatch, self._mod.ISketchSegment)
+                if int(segment.GetType()) != SW_SKETCH_ARC:
+                    raise SolidWorksError(f"segment {index} is not an arc or circle; a {kind} dimension needs one.")
+                arc = binding.wrap(dispatch, self._mod.ISketchArc)
+                if kind == "diameter" and not arc.IsCircle():
+                    raise SolidWorksError("an arc takes a radius, not a diameter.")
+                centre = binding.wrap(arc.GetCenterPoint2(), self._mod.ISketchPoint)
+                offset = arc.GetRadius() + self._DIMENSION_TEXT_OFFSET_M
+                segment.Select4(True, None)
+                add = self._model.AddRadialDimension2 if kind == "radius" else self._model.AddDiameterDimension2
+                display = add(centre.X + offset, centre.Y + offset, 0.0)
+                if display is None:
+                    raise SolidWorksError(f"SolidWorks refused a {kind} dimension on segment {index}.")
+                centre_mm = self._to_model_mm(to_model, centre.X, centre.Y, centre.Z)
+                dimension = binding.wrap(binding.wrap(display, self._mod.IDisplayDimension).GetDimension2(0),
+                                         self._mod.IDimension)
+                measured = round(m_to_mm(arc.GetRadius()) * (2 if kind == "diameter" else 1), 6)
+            name = dimension.GetNameForSelection()
+            if name in before_dimensions:
+                raise SolidWorksError(
+                    f"'{feature.Name}' already dimensions that with '{name}', so nothing was added. Change it "
+                    "with set_dimension, or delete it first (list_sketch_relations gives its index).")
+            if role:
+                dimension.Name = role
+                name = dimension.GetNameForSelection()
+            self._model.ForceRebuild3(False)
+            status = shape.GetConstrainedStatus()
+            if status == SW_OVER_DEFINED and status_before != SW_OVER_DEFINED:
+                removed = self._delete_dimension_relation(shape, name)
+                raise SolidWorksError(
+                    f"Adding the {kind} dimension '{name}' made the sketch over defined, so it "
+                    f"{'was removed' if removed else 'could not be removed'}. Delete what already holds it "
+                    "(list_sketch_relations) and add this one instead.")
+            if value is not None:
+                self._write_dimension(dimension, math.radians(value) if kind == "angle" else mm_to_m(value))
+            if kind == "angle":
+                measured = round(math.degrees(dimension.SystemValue), 6)
+                if value is not None and abs(measured - value) > 1e-6:
+                    removed = self._delete_dimension_relation(shape, name)
+                    raise SolidWorksError(
+                        f"'{name}' reads {measured:g} deg, not {value:g}; it "
+                        f"{'was removed' if removed else 'could not be removed'}. Another relation may hold "
+                        "the lines.")
+            else:
+                measured = round(m_to_mm(arc.GetRadius()) * (2 if kind == "diameter" else 1), 6)
+                wanted = value if kind == "radius" else (value / 2 if value is not None else None)
+                if wanted is not None and abs(m_to_mm(arc.GetRadius()) - wanted) > 1e-6:
+                    removed = self._delete_dimension_relation(shape, name)
+                    raise SolidWorksError(
+                        f"'{name}' measures {measured:g} mm, not {value:g}; the radius is "
+                        f"{m_to_mm(arc.GetRadius()):g} mm and it {'was removed' if removed else 'could not be removed'}.")
+            status = shape.GetConstrainedStatus()
+            result = {"ok": True, "sketch": feature.Name, "kind": kind, "dimension": name,
+                      "segments": indices, "fully_defined": status == SW_FULLY_CONSTRAINED,
+                      "status": SKETCH_STATUSES.get(status, f"status {status}")}
+            if kind == "angle":
+                result["value_deg"] = measured
+            else:
+                result["value_mm"] = measured
+                result["centre_mm"] = centre_mm
+            return result
 
     def extrude_sketch(self, sketch: str, depth_mm: float | None = None, reverse: bool = False,
                        name: str = "Extrude", up_to: str | None = None) -> dict:

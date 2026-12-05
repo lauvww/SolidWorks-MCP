@@ -129,6 +129,18 @@ stray drag in SolidWorks can change the part.
   the feature tree to imitate the shape it should have had. Work in small steps:
   deleting a relation is not rolled back if a later step fails, so
   `list_sketch_relations` again before the next one.
+- **Edit the sketch's entities, not its features.** `add_sketch_relation` puts a
+  relation back (coincident, collinear, parallel, perpendicular, tangent,
+  concentric, equal, midpoint, symmetric, horizontal, vertical, fixed,
+  merge-points) between segment indices from `read_sketch`, points `[x, y, z]`
+  or `'origin'`. `convert_sketch_entities` projects model edges into the sketch
+  as on-edge entities that follow the body; `offset_sketch_entities` offsets a
+  chain (a wall thickness); `trim_sketch_entities` cuts a segment at a point to
+  its nearest intersection; `delete_sketch_entities` removes segments.
+  `add_sketch_entity_dimension` dimensions an arc/circle by radius or diameter,
+  or the angle between two lines (give `at_mm` to choose which angle), and
+  drives it. All of them verify: a relation that would over-define the sketch is
+  removed again, and a dimension that does not take is removed and named.
 
 ## 4. Recipes
 

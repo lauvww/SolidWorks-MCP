@@ -21,20 +21,6 @@ def sketch_of(result, role):
     return result["dimensions"][role].split("@")[1]
 
 
-@pytest.fixture
-def scratch(sw):
-    """A new part for one test, closed unsaved afterwards.
-
-    Not the `part` fixture: deleting a relation on purpose can leave the sketch
-    under-defined, which `part` refuses at the end of a test.
-    """
-    sw.new_part()
-    try:
-        yield sw
-    finally:
-        sw.close_part(save=False)
-
-
 def dimension_names(listing):
     return {relation["dimension"]["name"] for relation in listing["relations"] if "dimension" in relation}
 

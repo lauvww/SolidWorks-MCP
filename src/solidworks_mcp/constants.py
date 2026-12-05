@@ -150,7 +150,13 @@ SW_CONSTRAINT_HORIZONTAL_POINTS = 25   # two points on one horizontal line
 SW_CONSTRAINT_VERTICAL_POINTS = 26     # two points on one vertical line
 SW_CONSTRAINT_RADIUS = 3               # the relation behind a radius dimension
 SW_CONSTRAINT_TANGENT = 6
+SW_CONSTRAINT_PARALLEL = 7
+SW_CONSTRAINT_PERPENDICULAR = 8
+SW_CONSTRAINT_CONCENTRIC = 10
+SW_CONSTRAINT_MIDPOINT = 12
+SW_CONSTRAINT_EQUAL = 14
 SW_CONSTRAINT_COLINEAR = 27
+SW_CONSTRAINT_MERGE_POINTS = 42
 SW_RELATIONS_ALL = 0                   # swSketchRelationFilterType_e, for GetRelations
 
 # swConstraintType_e, every value ISketchRelation.GetRelationType can return, as

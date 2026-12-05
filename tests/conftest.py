@@ -42,6 +42,20 @@ def _quiet_solidworks(request):
 
 
 @pytest.fixture
+def scratch(sw):
+    """A new part for one test, closed unsaved afterwards.
+
+    Not the `part` fixture: a test may leave its sketch under-defined on purpose
+    (delete a relation, trim an outline), which `part` refuses at the end.
+    """
+    sw.new_part()
+    try:
+        yield sw
+    finally:
+        sw.close_part(save=False)
+
+
+@pytest.fixture
 def part(sw):
     """A fresh empty part for one test; closed afterwards.
 

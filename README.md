@@ -35,7 +35,7 @@ it "looks about right".
   holes, counterbores, slots and pockets on any face; rounded polygon corners; ISO holes from the Hole Wizard; real ISO metric threads;
   fillets, chamfers, shells, patterns, mirrors, ribs, equations and materials. Assemblies
   with mates and interference checks. STEP/STL/3MF export and screenshots.
-  Engraved and embossed text. Work on existing parts: list, delete, suppress and reorder features; read, extrude and cut a person's sketches; import STEP. Colours per part or component. Joints with concentric and angle mates, checked over their range. Printability checks and dimensioned drawings. Planes at any offset or angle. Several bodies per part, combined and split. Variable fillets and full rounds. Free sketches with tangent arcs and splines. Sketch relations read, broken and re-dimensioned. 91 tools in total.
+  Engraved and embossed text. Work on existing parts: list, delete, suppress and reorder features; read, extrude and cut a person's sketches; import STEP. Colours per part or component. Joints with concentric and angle mates, checked over their range. Printability checks and dimensioned drawings. Planes at any offset or angle. Several bodies per part, combined and split. Variable fillets and full rounds. Free sketches with tangent arcs and splines. Sketch relations read, broken and re-added; entities converted, offset, trimmed, deleted; arcs and angles dimensioned. 97 tools in total.
 - **It fails loud.** A call that cannot do what was asked returns
   `{ok: false, error}` with the cause, never silently wrong geometry.
 - **A fixed, typed tool surface.** There is no "run arbitrary code" tool; the
@@ -254,6 +254,12 @@ The server speaks MCP over **stdio**.
 | `list_sketch_relations(sketch)` | Every relation of a sketch, numbered: type, suppressed, the geometry it holds (lines with ends, points, planes), and the name and value of a dimension |
 | `delete_sketch_relations(sketch, relations)` | Delete relations by index (symmetric, collinear, coincident, a shared dimension) to break a shape apart, then dimension the side that must move |
 | `add_sketch_dimension(sketch, point_mm, direction, value_mm, from_mm, role)` | Dimension a sketch point from the origin or another point (x/y distance or a line's length) and drive it |
+| `add_sketch_relation(sketch, relation, entities)` | Add a relation between segment indices, points or the origin: coincident, collinear, parallel, perpendicular, tangent, concentric, equal, midpoint, symmetric, horizontal, vertical, fixed, merge-points |
+| `convert_sketch_entities(sketch, edges, chain)` | Convert model edges into a sketch (Convert Entities): on-edge entities that follow the body |
+| `offset_sketch_entities(sketch, segments, distance_mm, both_directions, chain, construction)` | Offset sketch segments (Offset Entities), e.g. to hold a wall thickness |
+| `trim_sketch_entities(sketch, segment, at_mm)` | Trim a segment at a point to its nearest intersection (Trim to Closest) |
+| `delete_sketch_entities(sketch, segments)` | Delete sketch segments by read_sketch index |
+| `add_sketch_entity_dimension(sketch, segments, kind, value, role, at_mm)` | Dimension an arc/circle (radius or diameter) or the angle between two lines, and drive it |
 | `add_sketch(plane, start_mm, segments, name)` | Sketch an outline of lines, arcs and splines on any plane, fully defined: tangent where it flows, dimensioned from the origin |
 | `extrude_sketch(sketch, depth_mm, reverse, name, up_to)` / `cut_sketch(sketch, depth_mm, reverse, name)` | Build on an existing sketch by name (one a person drew): extrude it blind or up to the next face, or cut it blind or through all |
 | `list_dimensions(contains)` | Every dimension in the part, or those whose name or feature holds `contains`: name (for `set_dimension`), feature, value, unit |

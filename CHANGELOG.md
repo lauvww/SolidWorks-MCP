@@ -3,6 +3,30 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.23.0] — 2026-12-05
+
+### Added
+- `add_sketch_relation(sketch, relation, entities)` adds a relation to an
+  existing sketch: coincident, collinear, parallel, perpendicular, tangent,
+  concentric, equal, midpoint, symmetric (two entities and the line they mirror
+  about), horizontal/vertical (one line or two points), fixed or merge-points.
+  Entities are read_sketch segment indices, model points or the origin. A
+  refused relation is an error, and one that would over-define the sketch is
+  removed again.
+- `convert_sketch_entities(sketch, edges, chain)` converts model edges into a
+  sketch (Convert Entities), with add_fillet's edge selectors; the copies are
+  on-edge relations, so they follow the body.
+- `offset_sketch_entities(sketch, segments, distance_mm, both_directions, chain,
+  construction)` offsets sketch segments (Offset Entities).
+- `trim_sketch_entities(sketch, segment, at_mm)` trims a segment at a point to
+  its nearest intersection (Trim to Closest), removing the piece the point is
+  on.
+- `delete_sketch_entities(sketch, segments)` deletes sketch segments by
+  read_sketch index.
+- `add_sketch_entity_dimension(sketch, segments, kind, value, role, at_mm)`
+  dimensions an arc or circle by radius or diameter, or the angle between two
+  lines (at_mm chooses which angle), and drives it.
+
 ## [0.22.0] — 2026-12-05
 
 ### Added
