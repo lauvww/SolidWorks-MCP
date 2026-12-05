@@ -46,6 +46,7 @@ from .constants import (
     SW_ADD_MATE_NO_ERROR,
     SW_BODY_SOLID,
     SCREW_FITS,
+    SKETCH_RELATION_TYPES,
     SKETCH_STATUSES,
     SW_CHAMFER_ANGLE_DISTANCE,
     SW_COMPONENT_LIGHTWEIGHT_STATES,
@@ -88,6 +89,7 @@ from .constants import (
     SW_PREF_DEFAULT_TEMPLATE_PART,
     SW_FM_SWEEP_THREAD,
     SW_FULLY_CONSTRAINED,
+    SW_OVER_DEFINED,
     SW_HOR_LINEAR_DIMENSION,
     SW_IMPORT_ENTIRE_MODEL,
     SW_INSERT_DIMENSIONS,
@@ -4683,6 +4685,359 @@ class SolidWorksSession:
         moved = binding.wrap(binding.wrap(mathutil.CreatePoint(coords), self._mod.IMathPoint).MultiplyTransform(transform),
                              self._mod.IMathPoint)
         return [round(m_to_mm(c), 4) + 0.0 for c in moved.ArrayData]
+
+    # --- sketch relations: read, break, dimension --------------------------------
+    #
+    # A person's sketch often holds a shape together with relations (symmetric,
+    # collinear, coincident) and one shared dimension. Changing one side of it then
+    # means editing what holds the sketch: list the relations, break the ones that
+    # tie the sides, and dimension the side that must move -- not stacking cuts to
+    # imitate the shape the sketch should have had.
+
+    _POINT_TOLERANCE_MM = 0.01
+    _DIMENSION_TEXT_OFFSET_M = 0.002  # the dimension is placed this far off its point
+    _DIMENSION_DIRECTIONS = {"x": "horizontal", "y": "vertical", "aligned": "aligned"}
+
+    def _sketch_transforms(self, sketch) -> tuple:
+        """(sketch -> model, model -> sketch) IMathTransform for the sketch."""
+        model_to_sketch = binding.wrap(sketch.ModelToSketchTransform, self._mod.IMathTransform)
+        return model_to_sketch.Inverse(), model_to_sketch
+
+    def _sketch_points_model(self, sketch, to_model) -> list:
+        """(ISketchPoint, [x, y, z] in model mm) for every point of the sketch."""
+        points = []
+        for dispatch in sketch.GetSketchPoints2() or ():
+            point = binding.wrap(dispatch, self._mod.ISketchPoint)
+            points.append((point, self._to_model_mm(to_model, point.X, point.Y, point.Z)))
+        return points
+
+    def _sketch_point_at(self, sketch, to_model, where_mm, label: str) -> tuple:
+        """The sketch point at a model position [x, y] or [x, y, z] in mm, and the point."""
+        try:
+            wanted = [float(value) for value in where_mm]
+        except (TypeError, ValueError):
+            raise SolidWorksError(f"{label} must be [x, y] or [x, y, z] in mm (got {where_mm!r}).")
+        if len(wanted) not in (2, 3):
+            raise SolidWorksError(f"{label} must be [x, y] or [x, y, z] in mm (got {where_mm!r}).")
+        matches = [(point, at) for point, at in self._sketch_points_model(sketch, to_model)
+                   if all(abs(a - w) <= self._POINT_TOLERANCE_MM for a, w in zip(at, wanted))]
+        if len(matches) == 1:
+            return matches[0]
+        if not matches:
+            raise SolidWorksError(
+                f"No sketch point within {self._POINT_TOLERANCE_MM:g} mm of {label} {wanted}: read_sketch "
+                "lists a sketch's points as its segments' ends and centres.")
+        if len(wanted) == 2:
+            raise SolidWorksError(f"{len(matches)} sketch points lie at {label} {wanted}; give [x, y, z] "
+                                  "to say which one (read_sketch gives it).")
+        raise SolidWorksError(f"{len(matches)} sketch points lie at {label} {wanted}; the sketch has "
+                              "coincident points there.")
+
+    def _sketch_point_by_id(self, sketch, point):
+        """The same sketch point again, found by its persistent ID after a rebuild."""
+        wanted = tuple(point.GetID())
+        for dispatch in sketch.GetSketchPoints2() or ():
+            candidate = binding.wrap(dispatch, self._mod.ISketchPoint)
+            if tuple(candidate.GetID()) == wanted:
+                return candidate
+        return None
+
+    def _sketch_segments_model(self, sketch, to_model) -> list:
+        return [self._segment_entry(segment, to_model) for segment in sketch.GetSketchSegments() or ()]
+
+    @staticmethod
+    def _segment_index(segments: list, start: list, end: list):
+        """The read_sketch index of the line with these ends, or None."""
+        for index, segment in enumerate(segments):
+            if segment.get("type") != "line":
+                continue
+            if all(abs(a - b) <= 1e-4 for a, b in zip(segment["start_mm"], start)) and \
+                    all(abs(a - b) <= 1e-4 for a, b in zip(segment["end_mm"], end)):
+                return index
+        return None
+
+    # swSketchRelationEntityTypes_e: what ISketchRelation.GetEntitiesType reports
+    _RELATION_ENTITY_KINDS = {
+        0: "unknown", 1: "sub-sketch", 2: "point", 3: "line", 4: "arc", 5: "ellipse",
+        6: "parabola", 7: "spline", 8: "hatch", 9: "text", 10: "plane", 11: "cylinder",
+        12: "sphere", 13: "surface", 14: "dimension",
+    }
+
+    def _relation_entities(self, relation, to_model, segments) -> list:
+        """The relation's entities, typed by GetEntitiesType (the dispatches themselves
+        carry no early-binding type info)."""
+        entities = list(relation.GetEntities() or ())
+        kinds = list(relation.GetEntitiesType() or ())
+        if len(kinds) != len(entities):
+            kinds = [None] * len(entities)
+        return [self._relation_entity(entity, kind, to_model, segments)
+                for kind, entity in zip(kinds, entities)]
+
+    def _relation_entity(self, entity, kind, to_model, segments) -> dict:
+        """What one entity of a relation is, in model mm, for the agent to recognise."""
+        if kind == 3:  # line
+            line = binding.wrap(entity, self._mod.ISketchLine)
+            start_point = binding.wrap(line.GetStartPoint2(), self._mod.ISketchPoint)
+            end_point = binding.wrap(line.GetEndPoint2(), self._mod.ISketchPoint)
+            start = self._to_model_mm(to_model, start_point.X, start_point.Y, start_point.Z)
+            end = self._to_model_mm(to_model, end_point.X, end_point.Y, end_point.Z)
+            entry = {"kind": "line", "start_mm": start, "end_mm": end}
+            index = self._segment_index(segments, start, end)
+            if index is not None:
+                entry["segment_index"] = index
+            return entry
+        if kind == 2:  # point
+            point = binding.wrap(entity, self._mod.ISketchPoint)
+            return {"kind": "point", "at_mm": self._to_model_mm(to_model, point.X, point.Y, point.Z)}
+        if kind == 4:  # arc/circle
+            arc = binding.wrap(entity, self._mod.ISketchArc)
+            centre = binding.wrap(arc.GetCenterPoint2(), self._mod.ISketchPoint)
+            return {"kind": "arc", "centre_mm": self._to_model_mm(to_model, centre.X, centre.Y, centre.Z),
+                    "radius_mm": round(m_to_mm(arc.GetRadius()), 4)}
+        entry = {"kind": self._RELATION_ENTITY_KINDS.get(kind, f"type {kind}")}
+        try:
+            name = entity.Name
+        except Exception:  # the dispatch has no type info to resolve the property
+            name = None
+        if name:
+            entry["name"] = name
+        return entry
+
+    def _relation_dimension(self, relation):
+        """The dimension a relation carries, as _dimension_entries gives it, or None."""
+        try:
+            display = binding.wrap(relation.GetDisplayDimension(), self._mod.IDisplayDimension)
+            if display is None:
+                return None
+            dimension = binding.wrap(display.GetDimension2(0), self._mod.IDimension)
+        except pythoncom.com_error:
+            return None
+        angular = display.GetType() == SW_ANGULAR_DIMENSION
+        value = dimension.SystemValue
+        return {"name": dimension.GetNameForSelection(),
+                "value": round(math.degrees(value) if angular else m_to_mm(value), 6),
+                "unit": "deg" if angular else "mm",
+                "driving": dimension.DrivenState == SW_DIMENSION_DRIVING}
+
+    def _relation_entry(self, relation, to_model, segments, index: int) -> dict:
+        kind = relation.GetRelationType()
+        entry = {"index": index, "type": SKETCH_RELATION_TYPES.get(kind, f"relation {kind}"),
+                 "suppressed": bool(relation.Suppressed),
+                 "entities": self._relation_entities(relation, to_model, segments)}
+        dimension = self._relation_dimension(relation)
+        if dimension:
+            entry["dimension"] = dimension
+        return entry
+
+    @_reads_only
+    def list_sketch_relations(self, sketch: str) -> dict:
+        """Every relation of a sketch, numbered for delete_sketch_relations.
+
+        Each relation gives its type in SolidWorks' words, whether it is suppressed,
+        and the geometry it holds (lines with their ends and read_sketch index,
+        points with their position, planes by name); a dimension (distance, radius,
+        diameter, ...) gives its name and value too. Reads without making the
+        document active, so a person working in SolidWorks keeps their window.
+        """
+        feature = self._sketch_by_name(sketch)
+        shape = binding.wrap(feature.GetSpecificFeature2(), self._mod.ISketch)
+        to_model, _ = self._sketch_transforms(shape)
+        segments = self._sketch_segments_model(shape, to_model)
+        manager = binding.wrap(shape.RelationManager, self._mod.ISketchRelationManager)
+        relations = [self._relation_entry(binding.wrap(dispatch, self._mod.ISketchRelation),
+                                          to_model, segments, index)
+                     for index, dispatch in enumerate(manager.GetRelations(SW_RELATIONS_ALL) or (), 1)]
+        status = shape.GetConstrainedStatus()
+        return {"ok": True, "sketch": feature.Name, "fully_defined": status == SW_FULLY_CONSTRAINED,
+                "status": SKETCH_STATUSES.get(status, f"status {status}"),
+                "relations": relations, "dimensions": self._dimension_entries(feature)}
+
+    @contextlib.contextmanager
+    def _editing_sketch(self, feature):
+        """Open an existing sketch for editing and close it again, also on failure."""
+        model = self._model
+        model.ClearSelection2(True)
+        if not feature.Select2(False, 0):
+            raise SolidWorksError(f"Could not select the sketch '{feature.Name}' to edit it.")
+        model.EditSketch()
+        manager = binding.wrap(model.SketchManager, self._mod.ISketchManager)
+        shape = binding.wrap(manager.ActiveSketch, self._mod.ISketch)
+        if shape is None:
+            raise SolidWorksError(f"SolidWorks did not open the sketch '{feature.Name}' for editing.")
+        try:
+            yield shape, binding.wrap(shape.RelationManager, self._mod.ISketchRelationManager)
+        finally:
+            model.ClearSelection2(True)
+            manager.InsertSketch(True)
+
+    def delete_sketch_relations(self, sketch: str, relations: list) -> dict:
+        """Delete relations of a sketch by their index from list_sketch_relations.
+
+        This is how a shared shape is broken apart: delete the symmetric, collinear
+        or coincident relations that tie one side to the other, then dimension the
+        side that must move with add_sketch_dimension. Deleting a dimension is done
+        the same way: it appears among the relations, with its name and value.
+        Deleting is not rolled back when a later step fails, so list the sketch
+        again after it and work in small steps.
+        """
+        indices = self._relation_indices(relations)
+        feature = self._sketch_by_name(sketch)
+        deleted, kept = [], []
+        with self._editing_sketch(feature) as (shape, manager):
+            to_model, _ = self._sketch_transforms(shape)
+            segments = self._sketch_segments_model(shape, to_model)
+            all_relations = list(manager.GetRelations(SW_RELATIONS_ALL) or ())
+            for index in indices:
+                if index > len(all_relations):
+                    raise SolidWorksError(
+                        f"'{feature.Name}' has {len(all_relations)} relation(s); there is no {index}. "
+                        "List them again: list_sketch_relations numbers them in order.")
+            # Resolve every relation before deleting any: each deletion shifts the indices.
+            chosen = [(index, binding.wrap(all_relations[index - 1], self._mod.ISketchRelation))
+                      for index in indices]
+            entries = {index: self._relation_entry(relation, to_model, segments, index)
+                       for index, relation in chosen}
+            for index, relation in chosen:
+                (deleted if manager.DeleteRelation(relation) else kept).append(entries[index])
+            rebuilt = bool(self._model.ForceRebuild3(False))
+            status = shape.GetConstrainedStatus()
+        if kept:
+            def named(items):
+                return ", ".join(f"{item['index']} ({item['type']})" for item in items)
+            raise SolidWorksError(
+                f"SolidWorks kept relation(s) {named(kept)} of '{feature.Name}' and deleted {named(deleted) or 'none'}. "
+                f"The sketch is now {SKETCH_STATUSES.get(status, f'status {status}')}; list it again before going on.")
+        return {"ok": True, "sketch": feature.Name, "deleted": deleted, "removed": len(deleted),
+                "remaining": len(all_relations) - len(deleted), "rebuilt": rebuilt,
+                "fully_defined": status == SW_FULLY_CONSTRAINED,
+                "status": SKETCH_STATUSES.get(status, f"status {status}")}
+
+    @staticmethod
+    def _relation_indices(relations) -> list:
+        """The index list a caller gave, checked: whole numbers, from 1, each once."""
+        if isinstance(relations, int) and not isinstance(relations, bool):
+            relations = [relations]
+        if not relations:
+            raise SolidWorksError("Give at least one relation index (list_sketch_relations numbers them).")
+        indices = []
+        for value in relations:
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise SolidWorksError(f"Relation indices are whole numbers (got {value!r}).")
+            if value < 1:
+                raise SolidWorksError(f"Relation indices start at 1 (got {value}).")
+            if value in indices:
+                raise SolidWorksError(f"Relation {value} is given twice; give each once.")
+            indices.append(value)
+        return indices
+
+    def _delete_dimension_relation(self, sketch, dimension_name: str) -> bool:
+        """Delete the relation behind a dimension (undo an added dimension); True if gone."""
+        manager = binding.wrap(sketch.RelationManager, self._mod.ISketchRelationManager)
+        for dispatch in manager.GetRelations(SW_RELATIONS_ALL) or ():
+            relation = binding.wrap(dispatch, self._mod.ISketchRelation)
+            dimension = self._relation_dimension(relation)
+            if dimension and dimension["name"] == dimension_name:
+                return bool(manager.DeleteRelation(relation))
+        return False
+
+    def add_sketch_dimension(self, sketch: str, point_mm: list, direction: str = "y",
+                             value_mm: float | None = None, from_mm: list | None = None,
+                             role: str | None = None) -> dict:
+        """Dimension a sketch point from the origin (or another point) and drive it.
+
+        point_mm and from_mm are model positions [x, y, z] (as read_sketch and
+        list_sketch_relations give them), or [x, y] when only one point is there.
+        direction 'x'/'y' measures the horizontal/vertical distance, 'aligned' the
+        straight one (two points: a line's length). The dimension is measured in
+        the sketch's own directions -- for a sketch on the Front plane that is the
+        model's X/Y. value_mm drives it (a negative x/y puts the point on the other
+        side of the origin); without it the dimension keeps the measured value.
+        Returns the dimension's name (for set_dimension) and where the point is now.
+        """
+        direction = str(direction).lower()
+        if direction not in self._DIMENSION_DIRECTIONS:
+            raise SolidWorksError(f"direction must be 'x', 'y' or 'aligned' (got {direction!r}).")
+        if value_mm is not None and not isinstance(value_mm, (int, float)):
+            raise SolidWorksError(f"value_mm must be a number (got {value_mm!r}).")
+        feature = self._sketch_by_name(sketch)
+        # Read the dimensions before the sketch opens: an open sketch reports none
+        # through its feature. Adding a dimension to an already dimensioned point
+        # hands back the dimension that is there, it does not add a second one.
+        before_dimensions = {entry["name"] for entry in self._dimension_entries(feature)}
+        with self._editing_sketch(feature) as (shape, _):
+            status_before = shape.GetConstrainedStatus()
+            to_model, _ = self._sketch_transforms(shape)
+            point, at = self._sketch_point_at(shape, to_model, point_mm, "point_mm")
+            if from_mm is None:
+                base = self._origin_point()
+            else:
+                base, _ = self._sketch_point_at(shape, to_model, from_mm, "from_mm")
+            if tuple(point.GetID()) == tuple(base.GetID()):
+                raise SolidWorksError("point_mm and from_mm are the same sketch point.")
+            u, v, _ = self._sketch_coords(shape, *(mm_to_m(c) for c in at))
+            if not (point.Select4(False, None) and base.Select4(True, None)):
+                raise SolidWorksError(f"Could not select the point at {at} mm and what to measure it from.")
+            add = {"x": self._model.AddHorizontalDimension2,
+                   "y": self._model.AddVerticalDimension2,
+                   "aligned": self._model.AddDimension2}[direction]
+            display = add(u + self._DIMENSION_TEXT_OFFSET_M, v + self._DIMENSION_TEXT_OFFSET_M, 0.0)
+            if display is None:
+                raise SolidWorksError(
+                    f"SolidWorks refused a {self._DIMENSION_DIRECTIONS[direction]} dimension at {at} mm. The point is "
+                    "probably already defined there: list_sketch_relations shows the relations and dimensions "
+                    "that hold it, and one of them can be deleted first.")
+            dimension = binding.wrap(binding.wrap(display, self._mod.IDisplayDimension).GetDimension2(0),
+                                     self._mod.IDimension)
+            name = dimension.GetNameForSelection()
+            if name in before_dimensions:
+                raise SolidWorksError(
+                    f"'{feature.Name}' already dimensions that point with '{name}', so nothing was added. "
+                    "Change it with set_dimension, or delete it first (list_sketch_relations gives its index).")
+            if role:
+                dimension.Name = role
+                name = dimension.GetNameForSelection()
+            self._model.ForceRebuild3(False)  # a redundant dimension only shows as over defined after a rebuild
+            status = shape.GetConstrainedStatus()
+            if status == SW_OVER_DEFINED and status_before != SW_OVER_DEFINED:
+                removed = self._delete_dimension_relation(shape, name)
+                raise SolidWorksError(
+                    f"Adding the dimension '{name}' made the sketch over defined, so it "
+                    f"{'was removed' if removed else 'could not be removed'}. Delete the relation or dimension "
+                    "that already holds the point (list_sketch_relations) and add this one instead.")
+            rebuilt = None
+            if value_mm is not None:
+                rebuilt = self._write_dimension(dimension, mm_to_m(value_mm))
+                if abs(abs(dimension.SystemValue) - abs(mm_to_m(value_mm))) >= 1e-9:
+                    removed = self._delete_dimension_relation(shape, name)
+                    raise SolidWorksError(
+                        f"'{name}' kept its value {m_to_mm(abs(dimension.SystemValue)):g} mm instead of "
+                        f"{value_mm:g} mm and {'was removed' if removed else 'could not be removed'}: "
+                        "another relation or dimension holds the point, or SolidWorks cannot solve it there.")
+            after = self._sketch_point_by_id(shape, point)
+            if after is None:
+                raise SolidWorksError(f"The point at {at} mm disappeared from '{feature.Name}' while "
+                                      "dimensioning it.")
+            if from_mm is None:
+                base_after = self._origin_point()
+            else:
+                base_after = self._sketch_point_by_id(shape, base)
+                if base_after is None:
+                    raise SolidWorksError(f"The point to measure from disappeared from '{feature.Name}'.")
+            delta = {"x": after.X - base_after.X, "y": after.Y - base_after.Y,
+                     "aligned": math.hypot(after.X - base_after.X, after.Y - base_after.Y)}[direction]
+            if value_mm is not None and abs(delta - mm_to_m(value_mm)) > 1e-6:
+                removed = self._delete_dimension_relation(shape, name)
+                raise SolidWorksError(
+                    f"'{name}' reads {m_to_mm(delta):g} mm between the points, not {value_mm:g} mm; it "
+                    f"{'was removed' if removed else 'could not be removed'}. read_sketch shows where the "
+                    "geometry is now.")
+            status = shape.GetConstrainedStatus()
+            at_after = self._to_model_mm(to_model, after.X, after.Y, after.Z)
+            return {"ok": True, "sketch": feature.Name, "dimension": name,
+                    "direction": self._DIMENSION_DIRECTIONS[direction], "value_mm": round(m_to_mm(delta), 6),
+                    "at_mm": at_after, "rebuilt": rebuilt,
+                    "fully_defined": status == SW_FULLY_CONSTRAINED,
+                    "status": SKETCH_STATUSES.get(status, f"status {status}")}
 
     def extrude_sketch(self, sketch: str, depth_mm: float | None = None, reverse: bool = False,
                        name: str = "Extrude", up_to: str | None = None) -> dict:

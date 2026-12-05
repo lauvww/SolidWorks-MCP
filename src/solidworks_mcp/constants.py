@@ -144,6 +144,7 @@ LENGTH_UNITS = {0: "millimetres", 1: "centimetres", 2: "metres", 3: "inches", 4:
 SW_CONSTRAINT_HORIZONTAL = 4
 SW_CONSTRAINT_VERTICAL = 5
 SW_CONSTRAINT_COINCIDENT = 9
+SW_CONSTRAINT_SYMMETRIC = 11
 SW_CONSTRAINT_FIXED = 17
 SW_CONSTRAINT_HORIZONTAL_POINTS = 25   # two points on one horizontal line
 SW_CONSTRAINT_VERTICAL_POINTS = 26     # two points on one vertical line
@@ -151,6 +152,34 @@ SW_CONSTRAINT_RADIUS = 3               # the relation behind a radius dimension
 SW_CONSTRAINT_TANGENT = 6
 SW_CONSTRAINT_COLINEAR = 27
 SW_RELATIONS_ALL = 0                   # swSketchRelationFilterType_e, for GetRelations
+
+# swConstraintType_e, every value ISketchRelation.GetRelationType can return, as
+# the words SolidWorks uses in the sketch's relations list. Read from the installed
+# swconst.tlb (SOLIDWORKS 2025, typelib v33); the values the tools already use above
+# are the same on 2026 (v34). A tool names an unknown value "relation <n>".
+SKETCH_RELATION_TYPES = {
+    1: "distance", 2: "angle", 3: "radius", 4: "horizontal", 5: "vertical",
+    6: "tangent", 7: "parallel", 8: "perpendicular", 9: "coincident",
+    10: "concentric", 11: "symmetric", 12: "midpoint", 13: "at-intersection",
+    14: "equal", 15: "diameter", 16: "offset-edge", 17: "fixed",
+    18: "arc-angle-90", 19: "arc-angle-180", 20: "arc-angle-270",
+    21: "arc-angle-top", 22: "arc-angle-bottom", 23: "arc-angle-left", 24: "arc-angle-right",
+    25: "horizontal-points", 26: "vertical-points", 27: "collinear", 28: "co-radial",
+    29: "snap-grid", 30: "snap-length", 31: "snap-angle", 32: "on-edge",
+    40: "pierce", 41: "double-distance", 42: "merge-points", 43: "angle-3-points",
+    44: "arc-length", 45: "normal", 46: "normal-points", 47: "sketch-offset",
+    48: "along-x", 49: "along-y", 50: "along-z",
+    51: "along-x-points", 52: "along-y-points", 53: "along-z-points",
+    54: "parallel-yz", 55: "parallel-zx", 56: "intersection", 57: "patterned",
+    58: "isoparametric-by-point", 60: "fit-spline", 61: "equal-curvature", 62: "equal-tangent",
+    63: "tangent-face", 68: "traction", 69: "belt-traction",
+    70: "block-fixed-lock", 71: "block-normal-lock", 72: "block-rotate-lock",
+    73: "virtual-slot", 74: "fixed-slot", 75: "same-slots",
+    76: "linear-pattern-count", 77: "circular-pattern-count",
+    78: "radial-offset", 79: "planar-offset", 80: "equal-curvature-3d-align",
+    81: "flange-face-distance", 82: "conic-rho", 83: "c3-touch",
+    84: "double-angle", 85: "same-curve-length",
+}
 
 # swTextJustification_e (IModelDoc2.InsertSketchText): the point is the text's
 # lower-left corner and the text runs right from it.
@@ -163,6 +192,7 @@ SW_CONSTRAINED_CORNER_KEEP = 1
 # swConstrainedStatus_e (ISketch.GetConstrainedStatus), in the words SolidWorks
 # uses in its status bar
 SW_FULLY_CONSTRAINED = 3
+SW_OVER_DEFINED = 4
 SKETCH_STATUSES = {1: "status unknown", 2: "under defined", 3: "fully defined", 4: "over defined",
                    5: "no solution", 6: "invalid solution", 7: "autosolve off"}
 

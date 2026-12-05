@@ -27,6 +27,7 @@ Conventions
 - Every sketch is fully defined. Tools return `dimensions` ({role: 'width@Sketch1', ...}): change one with set_dimension, or drive several from a global variable via set_equation.
 - Other orientations: add_plane (an offset, or turned about x/y/z) and build on it with add_extruded_profile_on_plane or cut_profile_through_plane.
 - In a part a person drew, their sketches and planes work by name: read_sketch, extrude_sketch, cut_sketch; plane='Plane1' in add_mirror and cut_profile_through_plane.
+- A shared dimension or a symmetric/collinear relation tying two sides of a sketch: list_sketch_relations, delete what ties them with delete_sketch_relations, then add_sketch_dimension the side that must differ; never stack a cut to imitate the shape.
 - Flowing outlines (an S-bend, a hub running into a beam): add_sketch with lines, tangent arcs and splines, then extrude_sketch / cut_sketch.
 - A joint: concentric mate (cylinders by list_faces index, '#5') + coincident + angle mate; the angle mate's dimension turns it (set_dimension, check_motion).
 
@@ -795,6 +796,61 @@ async def read_sketch(name: str) -> dict:
     building on it with extrude_sketch / cut_sketch.
     """
     return await _call(_session.read_sketch, name)
+
+
+@mcp.tool()
+async def list_sketch_relations(sketch: str) -> dict:
+    """List the relations of a sketch, numbered for delete_sketch_relations.
+
+    Use this to see what holds a sketch together before changing it: every
+    relation gives its type in SolidWorks' words ('symmetric', 'collinear',
+    'coincident', 'horizontal', 'on-edge', ...), whether it is suppressed, and
+    the geometry it holds -- lines with their ends and their read_sketch index,
+    points with their position in mm, planes by name. A dimension (distance,
+    radius, diameter, angle) comes with its name and value, so a shared
+    dimension is recognisable and can be deleted by its index. Reads without
+    making the document active.
+    """
+    return await _call(_session.list_sketch_relations, sketch)
+
+
+@mcp.tool()
+async def delete_sketch_relations(sketch: str, relations: list) -> dict:
+    """Delete relations of a sketch, by index from list_sketch_relations.
+
+    This is how a shape that is held together the way it was drawn is broken
+    apart: delete the symmetric, collinear or coincident relations that tie one
+    side to the other, then dimension the side that must move with
+    add_sketch_dimension (rather than stacking a cut or a boss to imitate it).
+    A dimension is one of the relations: delete it by its index the same way.
+    Every index is resolved before anything is deleted, so the list is not
+    shifted mid-way. Deleting is not undone when a later step fails: list the
+    sketch again and work in small steps. Returns what was deleted, how many
+    relations remain, and whether the sketch is still fully defined.
+    """
+    return await _call(_session.delete_sketch_relations, sketch, relations)
+
+
+@mcp.tool()
+async def add_sketch_dimension(sketch: str, point_mm: list, direction: str = "y",
+                               value_mm: float | None = None, from_mm: list | None = None,
+                               role: str | None = None) -> dict:
+    """Add a driving dimension to a point of a sketch and, with value_mm, drive it.
+
+    point_mm and from_mm are model positions [x, y, z] as read_sketch and
+    list_sketch_relations give them (or [x, y] when only one point is there).
+    direction 'x'/'y' measures the horizontal/vertical distance from the origin
+    (from_mm: from another point); 'aligned' the straight distance between two
+    points, i.e. a line's length. A negative x/y puts the point on the other
+    side of the origin. Measured in the sketch's own directions: on the Front
+    plane that is the model's X/Y. value_mm drives the dimension (unless another
+    relation already holds the point: that would over-define the sketch, and the
+    dimension is removed and the refusal names it). Without value_mm the
+    dimension keeps the measured value. Returns the dimension's name (for
+    set_dimension), which way it measures, and where the point is now.
+    """
+    return await _call(_session.add_sketch_dimension, sketch, point_mm, direction, value_mm,
+                       from_mm, role)
 
 
 @mcp.tool()

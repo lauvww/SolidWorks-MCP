@@ -114,6 +114,21 @@ stray drag in SolidWorks can change the part.
   where the design means it (a hole that must stay centred, a slot at a
   fixed distance from an edge), so the part keeps working when a person
   changes its sizes.
+- **A sketch a person drew may share one dimension between two sides.** Its
+  relations hold the shape together; read them before cutting anything.
+  `list_sketch_relations` numbers them and gives the geometry each holds: lines
+  with their ends and `read_sketch` index, points with their position, planes by
+  name, and a dimension with its name and value (for `set_dimension`). When two
+  sides that must differ are tied by a symmetric, collinear, coincident or equal
+  relation, or by one shared dimension, delete those relations by index with
+  `delete_sketch_relations`, then dimension the side that must move:
+  `add_sketch_dimension(sketch, point_mm=[x, y, z], direction='y', value_mm=-94)`
+  measures in the sketch's own directions (on the Front plane, the model's
+  X/Y), and a negative x/y puts the point on the other side of the origin. The
+  sketch stays editable, dimensions drive it, and no cut or boss is stacked on
+  the feature tree to imitate the shape it should have had. Work in small steps:
+  deleting a relation is not rolled back if a later step fails, so
+  `list_sketch_relations` again before the next one.
 
 ## 4. Recipes
 

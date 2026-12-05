@@ -3,6 +3,35 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.22.0] — 2026-12-05
+
+### Added
+- `list_sketch_relations(sketch)` reads a sketch's relations the way SolidWorks'
+  own relations list shows them: type, suppressed, and the geometry each holds
+  (lines with their ends and `read_sketch` index, points with their position in
+  mm, planes by name). A dimension -- distance, radius, diameter, angle -- comes
+  with its name and value, so a shared dimension is visible before anything is
+  deleted.
+- `delete_sketch_relations(sketch, relations)` deletes relations by their index
+  from that list. This is how a shape that was drawn with a shared dimension or
+  a symmetric/collinear/coincident relation is broken apart: delete what ties
+  the side that must change to the side that must stay, then dimension the side
+  that moves -- instead of stacking a cut or a boss to imitate the shape.
+  Every index is resolved before the first deletion, so the list does not shift
+  mid-way; deleting a dimension is done the same way, by its relation's index.
+- `add_sketch_dimension(sketch, point_mm, direction, value_mm, from_mm, role)`
+  dimensions a point of an existing sketch from the origin (or from another
+  point): 'x'/'y' for a horizontal/vertical distance, 'aligned' for the straight
+  distance, i.e. a line's length. `value_mm` drives it (a negative x/y puts the
+  point on the other side of the origin); without it the dimension keeps the
+  measured value. It verifies the point actually moved there; a dimension that
+  would over-define the sketch is removed again and the refusal names the
+  relations to delete first. Returns the dimension's name for `set_dimension`.
+
+### Fixed
+- The server-portability test decodes the child server's stdout as UTF-8, so it
+  also runs on Windows installations whose console code page is not UTF-8.
+
 ## [0.21.0] — 2026-11-18
 
 ### Changed
