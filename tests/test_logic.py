@@ -1122,3 +1122,25 @@ def test_a_read_keeps_the_view_still_without_activating(s, monkeypatch):
     s._model, s._quiet_depth, s._reading = _Document(), 1, 1  # inside run_guarded, in a read
     assert s._require_model() is s._model  # no SolidWorks to activate in: it would fail
     assert stilled == [s._model], "a read left its document's view drawing"
+
+
+def test_recognition_mask_all(s):
+    assert s._recognition_mask("all") == 1023
+    assert s._recognition_mask(None) == 1023
+
+
+def test_recognition_mask_names(s):
+    assert s._recognition_mask(["extrude", "holes"]) == 1 | 8
+    assert s._recognition_mask("extrude, holes") == 1 | 8
+    assert s._recognition_mask("hole chamfer") == 8 | 16
+    assert s._recognition_mask(["fillets"]) == 16
+
+
+def test_recognition_mask_raw(s):
+    assert s._recognition_mask(39) == 39
+
+
+@pytest.mark.parametrize("bad", [0, 1024, "", "boss", ["extrude", "boss"]])
+def test_recognition_mask_invalid(s, bad):
+    with pytest.raises(SolidWorksError):
+        s._recognition_mask(bad)

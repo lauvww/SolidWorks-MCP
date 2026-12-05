@@ -76,20 +76,23 @@ class ComWorker:
         self._queue.put((fn, fut))
         return fut
 
-    async def call(self, fn):
+    async def call(self, fn, timeout_s: float | None = None):
         """Submit `fn` to the COM thread and await its result, with a timeout.
 
         On timeout the COM call is almost always blocked on a modal dialog. We
         cannot force-abort it, so we raise a clear, actionable error rather than
         hang forever. The job, if not yet started, is skipped when dequeued.
+        timeout_s overrides the default for one call (FeatureWorks recognition
+        runs for minutes on a complex part).
         """
+        timeout = self._call_timeout_s if timeout_s is None else timeout_s
         fut = self.submit(fn)
         try:
-            return await asyncio.wait_for(asyncio.wrap_future(fut), self._call_timeout_s)
+            return await asyncio.wait_for(asyncio.wrap_future(fut), timeout)
         except asyncio.TimeoutError:
             raise SolidWorksError(
-                f"SolidWorks did not respond within {self._call_timeout_s:.0f}s. "
-                "A modal dialog is probably open in SolidWorks. "
+                f"SolidWorks did not respond within {timeout:.0f}s. "
+                "A modal dialog is probably open in SolidWorks, or the operation is still running. "
                 "Close any dialogs; restart the server if it keeps hanging."
             )
 

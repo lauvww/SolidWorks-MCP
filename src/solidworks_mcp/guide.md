@@ -340,6 +340,19 @@ stray drag in SolidWorks can change the part.
   profile lies on a face. Change the person's dimensions with
   `set_dimension` (names from `read_sketch` or `list_dimensions`). Their
   planes work by name in `add_mirror` and `cut_profile_through_plane`.
+- **An imported STEP, made native**: `open_part` imports it. With 3D
+  Interconnect on it arrives as an `MBimport` feature linked to the source
+  file; `break_import_links` breaks that link into a plain `BaseBody`
+  (irreversible: the link is gone). Then `recognize_features` runs FeatureWorks
+  and builds a native feature tree. Keep `features="all"`: on this build
+  solid-only masks (`extrude`, `holes`, ...) recognized 0 features, while the
+  full mask (which includes the sheet-metal bits) works; a plate-like body may
+  then come back as sheet metal. Recognition can take minutes on a complex
+  part, so the call waits up to 15 minutes. FeatureWorks must be installed and
+  licensed (Tools > Add-Ins); the tool loads it on demand. Recognized sketches
+  are usually under-defined -- the result lists them, and the sketch tools
+  (`list_sketch_relations`, `add_sketch_relation`, `add_sketch_dimension`)
+  finish the job.
 
 ## 5. 3D printing
 

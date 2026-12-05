@@ -3,6 +3,33 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.24.0] — 2026-12-05
+
+### Added
+- `break_import_links()` breaks the 3D Interconnect link of every imported
+  feature in the current part, so a linked STEP/IGES/Parasolid body becomes a
+  plain `BaseBody` that feature editing and FeatureWorks can work on. Breaking
+  is irreversible; the result names the links broken.
+- `recognize_features(features="all", faces="all", create=True,
+  add_constraints=True, allow_fail=True)` recognizes an imported body's
+  features with FeatureWorks and builds a native feature tree. FeatureWorks is
+  loaded on demand from the SOLIDWORKS install; `features` takes 'all' or names
+  (extrude, volume, revolve, holes, chamfers, ribs, sheet-metal types), `faces`
+  takes 'all' or a point '@x,y,z'. The result lists the features added, the
+  sketches still under-defined and any feature that fails to rebuild. The call
+  waits up to 15 minutes (recognition is slow on complex parts); other calls
+  keep the 2-minute limit.
+- The COM worker takes a per-call timeout, which is how the FeatureWorks call
+  gets its longer limit.
+
+### Notes
+- Measured on SOLIDWORKS 2025 SP5: solid-only masks recognized 0 features on
+  test bodies; the full mask (with the sheet-metal bits) recognized them, and a
+  plate-like body came back as sheet metal. 'all' is the default for that
+  reason.
+- Recognized sketches are constrained but not dimensioned, and often still
+  under-defined; the sketch tools finish them.
+
 ## [0.23.0] — 2026-12-05
 
 ### Added

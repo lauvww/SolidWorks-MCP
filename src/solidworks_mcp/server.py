@@ -29,6 +29,7 @@ Conventions
 - In a part a person drew, their sketches and planes work by name: read_sketch, extrude_sketch, cut_sketch; plane='Plane1' in add_mirror and cut_profile_through_plane.
 - A shared dimension or a symmetric/collinear relation tying two sides of a sketch: list_sketch_relations, delete what ties them with delete_sketch_relations, then add_sketch_dimension the side that must differ; never stack a cut to imitate the shape.
 - A sketch's entities can be edited too: add_sketch_relation (put a relation back), convert_sketch_entities, offset_sketch_entities, trim_sketch_entities, delete_sketch_entities, and add_sketch_entity_dimension (radius/diameter/angle).
+- A STEP/IGES import arrives linked to its source (3D Interconnect): break_import_links makes it a plain body, then recognize_features (FeatureWorks) builds a native feature tree. Recognized sketches are often still under-defined: finish them with the sketch tools.
 - Flowing outlines (an S-bend, a hub running into a beam): add_sketch with lines, tangent arcs and splines, then extrude_sketch / cut_sketch.
 - A joint: concentric mate (cylinders by list_faces index, '#5') + coincident + angle mate; the angle mate's dimension turns it (set_dimension, check_motion).
 
@@ -93,15 +94,16 @@ else:
     _COM_ERROR = ()  # an empty tuple matches no exception
 
 
-async def _call(fn, *args, **kwargs) -> dict:
+async def _call(fn, *args, timeout: float | None = None, **kwargs) -> dict:
     """Run a session method on the COM thread and normalise errors to a result dict.
 
     It runs guarded: a call that fails leaves the current part as it was.
+    timeout (seconds) overrides the default for one call.
     """
     try:
         if _worker is None:
             return fn(*args, **kwargs)
-        return await _worker.call(lambda: _session.run_guarded(fn, *args, **kwargs))
+        return await _worker.call(lambda: _session.run_guarded(fn, *args, **kwargs), timeout_s=timeout)
     except Exception as exc:  # noqa: BLE001 - never leak a stack trace to the agent
         return _failure(exc)
 
@@ -1257,10 +1259,49 @@ async def open_part(path: str, allow_large: bool = False) -> dict:
     list_features shows its history, list_dimensions its dimensions. An
     imported body has no history, but the tools work on it (holes and pockets
     on its faces, bosses, fillets); an import returns its solid body count and
-    mass properties. A file holding an assembly is refused, and an import over
+    mass properties. With 3D Interconnect on, an import is linked to its source:
+    break_import_links makes it a plain body, then recognize_features builds a
+    native tree. A file holding an assembly is refused, and an import over
     30 MB unless allow_large=True (it can outlast the 2-minute call limit).
     """
     return await _call(_session.open_part, path, allow_large)
+
+
+@mcp.tool()
+async def break_import_links() -> dict:
+    """Break the 3D Interconnect links of imported features in the current part.
+
+    A STEP/IGES/Parasolid part imported with 3D Interconnect on carries an
+    MBimport feature linked to its source file. Break the link so the body is a
+    plain BaseBody that FeatureWorks and normal feature editing can work on.
+    Breaking is irreversible: the link to the source is gone. Returns the
+    features that were broken (and the BaseBody features now in the tree).
+    """
+    return await _call(_session.break_import_links)
+
+
+@mcp.tool()
+async def recognize_features(features: str | list = "all", faces: str = "all",
+                             create: bool = True, add_constraints: bool = True,
+                             allow_fail: bool = True) -> dict:
+    """Recognize an imported body's features with FeatureWorks, into a native tree.
+
+    FeatureWorks must be installed and licensed; the tool loads it on demand.
+    features: 'all' (the default) or names from 'extrude', 'volume', 'revolve',
+    'holes', 'chamfers', 'ribs' (and the sheet-metal types). On this build the
+    engine needs the sheet-metal bits in the mask to run at all (solid-only masks
+    recognized 0 in testing), which is why 'all' is the safe choice; a plate-like
+    body may then be recognized as sheet metal. faces: 'all' (default) or a point
+    '@x,y,z' on the face to start from. create builds the features; add_constraints
+    asks FeatureWorks to constrain their sketches; allow_fail keeps features that
+    need a rebuild. Recognition can take minutes on a complex part (the call waits
+    up to 15 minutes). Recognized sketches are often still under-defined: finish
+    them with list_sketch_relations, add_sketch_relation and add_sketch_dimension.
+    Returns the features it added, the sketches still under-defined and any
+    feature that fails to rebuild.
+    """
+    return await _call(_session.recognize_features, features, faces, create, add_constraints,
+                       allow_fail, timeout=900)
 
 
 # --- assemblies ---------------------------------------------------------------

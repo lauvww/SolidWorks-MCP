@@ -202,6 +202,18 @@ SW_OVER_DEFINED = 4
 SKETCH_STATUSES = {1: "status unknown", 2: "under defined", 3: "fully defined", 4: "over defined",
                    5: "no solution", 6: "invalid solution", 7: "autosolve off"}
 
+# FeatureWorks 2025 (FWorks.tlb, fworksapi.chm): the automatic-recognition option
+# bits IFeatureWorksApp.RecognizeFeatureAutomatic takes, and the creation options
+# CreateFeatures takes. The engine needs the sheet-metal bits in the mask to run at
+# all on this build (measured: solid-only masks recognize 0), which is why "all" is
+# the default.
+FW_RECOGNITION_OPTIONS = {
+    "extrude": 1, "volume": 2, "revolve": 4, "holes": 8, "chamfers": 16, "ribs": 32,
+    "base-flange": 64, "sketched-bend": 128, "edge-flange": 256, "hem-flange": 512,
+}
+FW_CREATE_ADD_CONSTRAINTS = 1   # fwAddConstraintsToSketch
+FW_CREATE_ALLOW_FAIL = 2        # fwAllowFailFeatureCreation
+
 # swDeleteSelectionOptions_e (IModelDocExtension.DeleteSelection2, a bitmask)
 SW_DELETE_CHILDREN = 1
 SW_DELETE_ABSORBED = 2   # the sketches the feature consumed go with it
