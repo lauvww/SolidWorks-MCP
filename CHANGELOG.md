@@ -3,6 +3,20 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.29.0] — 2026-12-06
+
+### Changed (refactor, no behaviour change)
+- The 103 MCP tools are grouped into domain modules under `parts/`, `documents/`,
+  `assemblies/` and `drawings/`, collected by `registry.py`; `server.py` now
+  only creates the FastMCP app, mounts the registry and runs it.
+- `runtime.py` owns the COM worker/session, `_call`, error normalisation and
+  `_NoSolidWorks`; `session.py` keeps the state and one-line delegates.
+- Shared selectors, body measurement and sketch/feature helpers moved to
+  `selection.py`, `body_kit.py` and `feature_kit.py`.
+- No tool name, parameter, default, docstring or return structure changed; the
+  public import paths (`solidworks_mcp.session`, `.binding`, `.units`, `.errors`,
+  `.constants`, `.sketch_constraints`, `.free_sketch`) are unchanged.
+
 ## [0.28.0] — 2026-12-05
 
 ### Added

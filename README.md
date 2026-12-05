@@ -310,15 +310,28 @@ SolidWorks-internal metre/radian units at the boundary.
 
 ## Architecture
 
+The tools are modular by domain; `session.py` keeps the state and delegates each
+operation to its module. The full guide is in
+[`Docs/ARCHITECTURE.md`](Docs/ARCHITECTURE.md).
+
 ```
 src/solidworks_mcp/
-  binding.py     early-binding plumbing (wrap raw dispatches in generated classes)
-  com_worker.py  one dedicated STA thread; all COM calls serialised through it
-  session.py     SolidWorks operations (must run on the COM thread)
-  server.py      FastMCP tools that delegate to session via the worker
-  constants.py   enum values read from the installed typelib (verified)
-  units.py       mm<->m, deg<->rad
-  errors.py      SolidWorksError -> agent-facing {ok:false,error}
+  server.py       FastMCP app, instructions, guide resource, main()
+  runtime.py      the one worker/session, _call and error normalisation
+  registry.py     @tool collector + mount(mcp)
+  session.py      state, run_guarded, quiet/active document, one-line delegates
+  selection.py    face/edge/point selectors
+  body_kit.py     body volumes, boxes and overlaps
+  feature_kit.py  shared sketch and feature helpers
+  documents/      open, save, export, close
+  parts/          create, planes, sketch, cut, holes, features, bodies, params, inspect
+  assemblies/     create, components, mates, inspect, convert
+  drawings/       make_drawing
+  binding.py      early-binding plumbing (wrap raw dispatches in generated classes)
+  com_worker.py   one dedicated STA thread; all COM calls serialised through it
+  constants.py    enum values read from the installed typelib (verified)
+  units.py        mm<->m, deg<->rad
+  errors.py       SolidWorksError -> agent-facing {ok:false,error}
 ```
 
 Two non-obvious design decisions, both load-bearing:
