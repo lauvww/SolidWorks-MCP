@@ -38,6 +38,7 @@ from .constants import (
     FW_CREATE_ALLOW_FAIL,
     FW_RECOGNITION_OPTIONS,
     IMPORT_FORMATS,
+    SW_BODY_INTERSECT,
     SW_BODY_SHEET,
     SW_INSERT_PART_BREAK_LINK,
     SW_INSERT_PART_PLANES,
@@ -568,8 +569,16 @@ class SolidWorksSession:
         BaseBody. Breaking is irreversible: the link to the source is gone.
         """
         self._require_part()
-        links = [feature for feature in self._iter_features()
-                 if feature.GetTypeName2() == "MBimport"]
+        links = []
+        for feature in self._iter_features():
+            try:
+                if feature.Is3DInterconnectFeature:
+                    links.append(feature)
+                    continue
+            except pythoncom.com_error:
+                pass
+            if feature.GetTypeName2() == "MBimport":
+                links.append(feature)
         if not links:
             raise SolidWorksError(
                 "No 3D Interconnect link to break in this part. The import was either made with 3D "
@@ -616,9 +625,11 @@ class SolidWorksSession:
         except pythoncom.com_error:
             app = None
         if app is None:
+            loaded = (" It reported itself already loaded, but its object is not available."
+                      if status == 2 else "")
             raise SolidWorksError(
-                f"FeatureWorks could not be loaded (LoadAddIn returned {status}). Enable FeatureWorks in "
-                "Tools > Add-Ins and check that its license is available.")
+                f"FeatureWorks could not be loaded (LoadAddIn returned {status}).{loaded} Enable FeatureWorks "
+                "in Tools > Add-Ins and check that its license is available.")
         return app
 
     _FW_ALIASES = {"hole": "holes", "chamfer": "chamfers", "fillet": "chamfers",
@@ -679,12 +690,13 @@ class SolidWorksSession:
         choice. faces: 'all', or a point '@x,y,z' on a face to start from. create
         makes the features (add_constraints asks FeatureWorks to constrain their
         sketches; allow_fail keeps features that need a rebuild). Recognition can
-        take minutes on a complex part.
+        take minutes on a complex part. under_defined and failing_features describe
+        the whole part, not only the features this call added.
         """
         self._require_part()
         mask = self._recognition_mask(features)
+        body = self._solid_body(visible_only=False)
         app = self._featureworks()
-        body = self._solid_body()
         selected = self._select_faces_for_recognition(body, faces)
         if selected == 0:
             raise SolidWorksError("No face of the body could be selected; FeatureWorks needs a face selection.")
@@ -695,7 +707,8 @@ class SolidWorksSession:
             raise SolidWorksError(
                 "FeatureWorks recognized no feature. It needs the FeatureWorks add-in enabled and licensed "
                 "(Tools > Add-Ins), a face selected (faces='all' is the default) and usually the full mask "
-                "(features='all'); solid-only masks returned 0 in testing.")
+                "(features='all'); solid-only masks returned 0 in testing. If the body still carries a "
+                "3D Interconnect link, call break_import_links first.")
         created = None
         if create:
             options = ((FW_CREATE_ADD_CONSTRAINTS if add_constraints else 0)
@@ -769,10 +782,10 @@ class SolidWorksSession:
         return binding.wrap(binding.wrap(feat.GetSpecificFeature2(), self._mod.IRefPlane).Transform,
                             self._mod.IMathTransform).ArrayData
 
-    def _solid_body(self):
+    def _solid_body(self, visible_only: bool = True):
         """The first solid body of the current part (early-bound IBody2)."""
         part = self._require_part()
-        bodies = part.GetBodies2(SW_BODY_SOLID, True)
+        bodies = part.GetBodies2(SW_BODY_SOLID, visible_only)
         if not bodies:
             raise SolidWorksError("No solid body; build geometry first (e.g. add_box).")
         if not isinstance(bodies, (list, tuple)):
@@ -6425,6 +6438,14 @@ class SolidWorksSession:
                 for axis in range(3)]
         return self._joined_box([{"min_mm": [round(v, 4) for v in low], "max_mm": [round(v, 4) for v in high]}])
 
+    @staticmethod
+    def _same_path(first: str, second: str) -> bool:
+        """Whether two paths name the same file (samefile, else normalised)."""
+        try:
+            return os.path.samefile(first, second)
+        except OSError:
+            return os.path.normcase(os.path.abspath(first)) == os.path.normcase(os.path.abspath(second))
+
     def insert_part(self, path: str, configuration: str = "", break_link: bool = False,
                     planes: bool = False) -> dict:
         """Insert another part's solid bodies into this part, as Insert > Part does.
@@ -6445,12 +6466,13 @@ class SolidWorksSession:
         if not os.path.isfile(abs_path):
             raise SolidWorksError(f"File not found: {abs_path}")
         current = self._model.GetPathName()
-        if current and os.path.normcase(os.path.abspath(current)) == os.path.normcase(abs_path):
+        if current and self._same_path(current, abs_path):
             raise SolidWorksError("That is the current part: insert a different part.")
+        configuration = str(configuration or "").strip()
         options = SW_INSERT_PART_SOLIDS | (SW_INSERT_PART_PLANES if planes else 0)
         if break_link:
             options |= SW_INSERT_PART_BREAK_LINK
-        before = {body.Name for body in self._part_bodies()}
+        before = self._part_bodies()
         part = binding.wrap(self._model, self._mod.IPartDoc)
         feature = part.InsertPart3(abs_path, options, configuration)
         if feature is None:
@@ -6460,7 +6482,22 @@ class SolidWorksSession:
         feature = binding.wrap(feature, self._mod.IFeature)
         self._model.ForceRebuild3(False)
         bodies = self._part_bodies()
-        inserted = [body for body in bodies if body.Name not in before]
+        # the bodies the feature brought in, from its own faces: names are not
+        # identity (a source body may share a name with an existing one)
+        solid_names = {body.Name for body in bodies}
+        try:
+            inserted = []
+            for face in feature.GetFaces() or ():
+                body = binding.wrap(face, self._mod.IFace2).GetBody()
+                body = binding.wrap(body, self._mod.IBody2) if body is not None else None
+                if (body is not None and body.Name in solid_names
+                        and all(body.Name != seen.Name for seen in inserted)):
+                    inserted.append(body)
+        except pythoncom.com_error:
+            inserted = []
+        if not inserted:
+            before_names = {body.Name for body in before}
+            inserted = [body for body in bodies if body.Name not in before_names]
         if not inserted:
             raise SolidWorksError(
                 f"{os.path.basename(abs_path)} brought in no solid body (only surfaces, or the configuration "
@@ -6479,28 +6516,33 @@ class SolidWorksSession:
         return float(body.GetMassProperties(1.0)[3] * 1e9)
 
     def _body_overlap(self, main, tool):
-        """What main and tool share, measured on transient bodies: volume and box.
+        """What main and tool share: volume and box, or None if it cannot be measured."""
+        try:
+            return self._overlap_of_copies(main.Copy(), tool.Copy())
+        except Exception:  # noqa: BLE001 - a report must never fail the combine
+            return None
 
-        IBody2.Operations2 is a body-level boolean that leaves the model alone.
-        Returns None when the two do not intersect (or the check fails).
+    def _overlap_of_copies(self, main_copy, tool_copy):
+        """What two temporary bodies share (Operations2 needs temporary bodies).
+
+        Returns {'volume_mm3': 0.0} when they do not intersect, None when the
+        measurement fails.
         """
         try:
-            # Operations2 works on temporary bodies: copy both first, or it fails
-            main_copy, tool_copy = main.Copy(), tool.Copy()
-            raw = main_copy.Operations2(15901, tool_copy)  # swBodyOperationType_e: SWBODYINTERSECT
-        except pythoncom.com_error:
+            raw = main_copy.Operations2(SW_BODY_INTERSECT, tool_copy)
+            pieces = raw[0] if isinstance(raw, tuple) and len(raw) == 2 else raw
+            if not pieces:
+                return {"volume_mm3": 0.0, "bounding_box_mm": None}
+            if not isinstance(pieces, (list, tuple)):
+                pieces = [pieces]
+            bodies = [binding.wrap(piece, self._mod.IBody2) for piece in pieces]
+            volume = sum(self._body_volume(body) for body in bodies)
+            if volume <= 0:
+                return {"volume_mm3": 0.0, "bounding_box_mm": None}
+            return {"volume_mm3": round(volume, 4),
+                    "bounding_box_mm": self._joined_box([self._body_box(body) for body in bodies])}
+        except Exception:  # noqa: BLE001
             return None
-        pieces = raw[0] if isinstance(raw, tuple) and len(raw) == 2 else raw
-        if not pieces:
-            return None
-        if not isinstance(pieces, (list, tuple)):
-            pieces = [pieces]
-        bodies = [binding.wrap(piece, self._mod.IBody2) for piece in pieces]
-        volume = sum(self._body_volume(body) for body in bodies)
-        if volume <= 0:
-            return None
-        return {"volume_mm3": round(volume, 4),
-                "bounding_box_mm": self._joined_box([self._body_box(body) for body in bodies])}
 
     def combine_bodies(self, operation: str, main: str, tools: list | None = None, name: str = "Combine") -> dict:
         """Combine solid bodies of the part into `main` (a list_bodies name):
@@ -6521,7 +6563,13 @@ class SolidWorksSession:
             raise SolidWorksError(f"Give other bodies of the part to combine with '{main}' "
                                   f"(there are: {', '.join(bodies)}; got {names}).")
         volumes_before = {body_name: self._body_volume(body) for body_name, body in bodies.items()}
-        overlaps = {body_name: self._body_overlap(bodies[main], bodies[body_name]) for body_name in names}
+        # copy now: the combine consumes the tool bodies; Operations2 needs copies
+        copies = {}
+        for body_name in names:
+            try:
+                copies[body_name] = (bodies[main].Copy(), bodies[body_name].Copy())
+            except Exception:  # noqa: BLE001
+                copies[body_name] = None
         model.ClearSelection2(True)
         # the list holds the main body too: add and common fail without it (verified)
         feat_mgr = binding.wrap(model.FeatureManager, self._mod.IFeatureManager)
@@ -6531,14 +6579,18 @@ class SolidWorksSession:
                                     [bodies[n]._oleobj_ for n in [main, *names]]))
         if combined is None:
             raise SolidWorksError(f"SolidWorks could not {key} {', '.join(names)} and '{main}': do they overlap?")
-        result = self._finish_feature(combined, name, combined=[main, *names])
+        result = self._finish_feature(binding.wrap(combined, self._mod.IFeature), name,
+                                      combined=[main, *names])
         remaining = self._part_bodies()
         main_before = volumes_before[main]
-        produced = combined.GetBody()
-        main_after = binding.wrap(produced, self._mod.IBody2) if produced is not None else None
-        if main_after is None:
-            main_after = next((body for body in remaining if body.Name == combined.Name), None)
-        main_after_volume = self._body_volume(main_after) if main_after is not None else None
+        # the main body may come out as several pieces (a cut that splits it), so
+        # sum everything left and subtract the bodies the combine did not touch
+        untouched = [body_name for body_name in bodies if body_name not in {main, *names}]
+        try:
+            main_after_volume = (sum(self._body_volume(body) for body in remaining)
+                                 - sum(volumes_before[body_name] for body_name in untouched))
+        except Exception:  # noqa: BLE001
+            main_after_volume = None
         volumes = {"main_before_mm3": round(main_before, 4)}
         if main_after_volume is not None:
             volumes["main_after_mm3"] = round(main_after_volume, 4)
@@ -6550,10 +6602,13 @@ class SolidWorksSession:
                 volumes["kept_mm3"] = round(main_after_volume, 4)
                 volumes["removed_mm3"] = round(main_before - main_after_volume, 4)
         result["volumes"] = volumes
+        overlaps = {body_name: (self._overlap_of_copies(*copies[body_name])
+                               if copies.get(body_name) else None)
+                    for body_name in names}
         result["tools_detail"] = [
             {"name": body_name,
              "volume_mm3": round(volumes_before[body_name], 4),
-             "overlap_mm3": overlaps[body_name]["volume_mm3"] if overlaps[body_name] else 0.0,
+             "overlap_mm3": overlaps[body_name]["volume_mm3"] if overlaps[body_name] else None,
              "overlap_box_mm": overlaps[body_name]["bounding_box_mm"] if overlaps[body_name] else None}
             for body_name in names]
         result["bodies"] = [body.Name for body in remaining]
@@ -7218,14 +7273,36 @@ class SolidWorksSession:
         self._model = model
         return {"ok": True, "title": model.GetTitle(), "path": abs_path}
 
+    def _assembly_component_paths(self) -> set:
+        """Normalised paths of every component of the current assembly, nested too."""
+        model = self._require_model()
+        if int(model.GetType()) != SW_DOC_ASSEMBLY:
+            return set()
+        assembly = binding.wrap(model, self._mod.IAssemblyDoc)
+        paths = set()
+
+        def walk(components, depth):
+            if depth > 20:
+                return
+            for component in components or ():
+                comp = binding.wrap(component, self._mod.IComponent2)
+                path = comp.GetPathName()
+                if path:
+                    paths.add(os.path.normcase(os.path.abspath(path)))
+                walk(comp.GetChildren(), depth + 1)
+
+        walk(assembly.GetComponents(False), 0)
+        return paths
+
     def save_assembly_as_part(self, output: str, mode: str = "all") -> dict:
         """Save the current assembly as one part (File > Save As > Part).
 
-        mode: 'all' turns every component into a body of one multi-body part;
-        'exterior_components' keeps only components visible from outside;
-        'exterior_faces' saves the outside faces as surface bodies. This is how
-        an assembly (or a STEP imported with open_assembly) becomes a single
-        .sldprt that insert_part can put into another part and combine.
+        mode: 'all' turns every visible, unsuppressed component into a body of
+        one multi-body part; 'exterior_components' keeps only components visible
+        from outside; 'exterior_faces' saves the outside faces as surface bodies
+        (a surface part: insert_part cannot take it). This is how an assembly
+        (or a STEP imported with open_assembly) becomes a single .sldprt that
+        insert_part can put into another part and combine.
         """
         model = self._require_model()
         if int(model.GetType()) != SW_DOC_ASSEMBLY:
@@ -7238,6 +7315,21 @@ class SolidWorksSession:
         abs_path = os.path.abspath(output)
         if os.path.splitext(abs_path)[1].lower() != ".sldprt":
             raise SolidWorksError("output must be a .sldprt path (the part to write).")
+        current = model.GetPathName()
+        if current and self._same_path(current, abs_path):
+            raise SolidWorksError("The output is the assembly itself; choose a different .sldprt path.")
+        for doc in self._open_documents():
+            path = doc.GetPathName()
+            if path and self._same_path(path, abs_path):
+                raise SolidWorksError(
+                    f"'{abs_path}' is already open in SolidWorks. Close it or choose another name: "
+                    "writing over an open document would leave the old geometry in memory.")
+        if os.path.normcase(abs_path) in self._assembly_component_paths():
+            raise SolidWorksError(
+                f"'{abs_path}' is a component of this assembly; saving the assembly as a part over it "
+                "would replace that component. Choose another name.")
+        os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+        before_mtime = os.path.getmtime(abs_path) if os.path.isfile(abs_path) else None
         sw = self._ensure()
         previous = sw.GetUserPreferenceIntegerValue(SW_SAVE_ASM_AS_PART_PREFERENCE)
         sw.SetUserPreferenceIntegerValue(SW_SAVE_ASM_AS_PART_PREFERENCE, SW_SAVE_ASM_AS_PART_MODES[key])
@@ -7245,7 +7337,10 @@ class SolidWorksSession:
             extension = binding.wrap(model.Extension, self._mod.IModelDocExtension)
             raw = extension.SaveAs(abs_path, 0, 1, None, 0, 0)  # current version, silent
         finally:
-            sw.SetUserPreferenceIntegerValue(SW_SAVE_ASM_AS_PART_PREFERENCE, previous)
+            try:
+                sw.SetUserPreferenceIntegerValue(SW_SAVE_ASM_AS_PART_PREFERENCE, previous)
+            except pythoncom.com_error:
+                pass
         if isinstance(raw, tuple):
             saved = bool(raw[0])
             errors = int(raw[1] or 0) if len(raw) > 1 else 0
@@ -7253,32 +7348,45 @@ class SolidWorksSession:
         else:
             saved, errors, warnings = bool(raw), 0, 0
         if not saved or errors:
+            detail = f"errors {errors}, warnings {warnings}" if errors else "SaveAs returned False"
             raise SolidWorksError(
-                f"SolidWorks could not save the assembly as a part (errors {errors}, warnings {warnings}). "
-                "Check that the assembly has solid components and the folder is writable.")
+                f"SolidWorks could not save the assembly as a part ({detail}). Check that the assembly "
+                "has solid components and that the target is not open or locked.")
+        if not os.path.isfile(abs_path) or (before_mtime is not None
+                                           and os.path.getmtime(abs_path) == before_mtime):
+            raise SolidWorksError(
+                f"Write failed: '{abs_path}' was not (re)written; is the file open or locked?")
+        titles_before = {doc.GetTitle() for doc in self._open_documents()}
         part = next((binding.wrap(doc, self._mod.IModelDoc2) for doc in self._open_documents()
-                     if os.path.normcase(os.path.abspath(doc.GetPathName() or "")) == os.path.normcase(abs_path)),
-                    None)
+                     if doc.GetPathName() and self._same_path(doc.GetPathName(), abs_path)), None)
         opened_here = False
-        if part is None:
-            # open it once to check what came out, then close it again
-            loaded = sw.OpenDoc6(abs_path, SW_DOC_PART, 1, "", 0, 0)
-            loaded = loaded[0] if isinstance(loaded, tuple) else loaded
-            part = binding.wrap(loaded, self._mod.IModelDoc2) if loaded is not None else None
-            opened_here = part is not None
-        result = {"ok": True, "path": abs_path, "mode": key, "errors": errors, "warnings": warnings}
-        if part is not None:
+        try:
+            if part is None:
+                # open it once to check what came out, then close it again
+                loaded = sw.OpenDoc6(abs_path, SW_DOC_PART, 1, "", 0, 0)
+                loaded = loaded[0] if isinstance(loaded, tuple) else loaded
+                part = binding.wrap(loaded, self._mod.IModelDoc2) if loaded is not None else None
+                opened_here = part is not None and part.GetTitle() not in titles_before
+            result = {"ok": True, "path": abs_path, "mode": key, "errors": errors, "warnings": warnings}
+            if part is None:
+                result["verified"] = False
+                result["problem"] = ("The part was written but could not be reopened to check its bodies; "
+                                     "open it with open_part to see them.")
+                return result
             part_doc = binding.wrap(part, self._mod.IPartDoc)
-            solids = [binding.wrap(body, self._mod.IBody2) for body in part_doc.GetBodies2(SW_BODY_SOLID, False) or ()]
-            sheets = [binding.wrap(body, self._mod.IBody2) for body in part_doc.GetBodies2(SW_BODY_SHEET, False) or ()]
+            solids = [binding.wrap(body, self._mod.IBody2)
+                      for body in part_doc.GetBodies2(SW_BODY_SOLID, False) or ()]
+            sheets = [binding.wrap(body, self._mod.IBody2)
+                      for body in part_doc.GetBodies2(SW_BODY_SHEET, False) or ()]
+            result["verified"] = True
             result["solid_bodies"] = len(solids)
             result["sheet_bodies"] = len(sheets)
             result["bodies"] = [body.Name for body in [*solids, *sheets]]
             result["volume_mm3"] = round(sum(self._body_volume(body) for body in solids), 4)
-            if opened_here:
-                part.SetSaveFlag()
+            return result
+        finally:
+            if opened_here and part is not None:
                 sw.CloseDoc(part.GetTitle())
-        return result
 
     def save_assembly(self, path: str) -> dict:
         """Save the current assembly to a native .sldasm file (silent)."""

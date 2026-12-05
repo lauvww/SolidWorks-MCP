@@ -97,8 +97,9 @@ else:
 async def _call(fn, *args, timeout: float | None = None, **kwargs) -> dict:
     """Run a session method on the COM thread and normalise errors to a result dict.
 
-    It runs guarded: a call that fails leaves the current part as it was.
-    timeout (seconds) overrides the default for one call.
+    It runs guarded: a call that fails rolls back the features it added, as far
+    as that is possible (an unlinked import, a written file or a timed-out call
+    cannot be undone). timeout (seconds) overrides the default for one call.
     """
     try:
         if _worker is None:
@@ -373,7 +374,11 @@ async def combine_bodies(operation: str, main: str, tools: list | None = None, n
     main body's volume before and after (removed_mm3 for subtract, added_mm3
     for add: what the operation took out or put in) and, per tool body, its
     volume and the volume it shared with main (overlap_mm3, with the box of
-    that shared region) -- what each body cut.
+    that shared region). For subtract that overlap is what the body cut; for
+    add it is the material that would have been counted twice; for common it is
+    what survives. overlap_mm3 is null when it could not be measured. Tool
+    bodies that overlap each other each report their own overlap, so their sum
+    can exceed the total removed.
     """
     return await _call(_session.combine_bodies, operation, main, tools, name)
 
@@ -1318,8 +1323,8 @@ async def recognize_features(features: str | list = "all", faces: str = "all",
     need a rebuild. Recognition can take minutes on a complex part (the call waits
     up to 15 minutes). Recognized sketches are often still under-defined: finish
     them with list_sketch_relations, add_sketch_relation and add_sketch_dimension.
-    Returns the features it added, the sketches still under-defined and any
-    feature that fails to rebuild.
+    Returns the features it added, and the sketches still under-defined and any
+    feature that fails to rebuild in the whole part (not only the new features).
     """
     return await _call(_session.recognize_features, features, faces, create, add_constraints,
                        allow_fail, timeout=900)
@@ -1354,13 +1359,16 @@ async def open_assembly(path: str, allow_large: bool = False) -> dict:
 async def save_assembly_as_part(output: str, mode: str = "all") -> dict:
     """Save the current assembly as one part (File > Save As > Part).
 
-    mode 'all' turns every component into a body of one multi-body part -- the
-    four cores of an assembly become one part -- 'exterior_components' keeps
-    only the components visible from outside, 'exterior_faces' saves the
-    outside faces as surface bodies. The assembly stays open; the new .sldprt
-    is opened too (its bodies are in the result). A STEP holding an assembly is
-    first opened with open_assembly, then saved here; the part can then go into
-    another part with insert_part and be combined.
+    mode 'all' turns every visible, unsuppressed component into a body of one
+    multi-body part -- the four cores of an assembly become one part --
+    'exterior_components' keeps only the components visible from outside,
+    'exterior_faces' saves the outside faces as surface bodies (a surface part,
+    which insert_part cannot take). The assembly stays open. The new .sldprt is
+    opened once to report its bodies and total solid volume, then closed unless
+    it was already open. A STEP holding an assembly is first opened with
+    open_assembly, then saved here; the part can then go into another part with
+    insert_part and be combined. The output must not be open, a component of
+    the assembly, or the assembly itself.
     """
     return await _call(_session.save_assembly_as_part, output, mode)
 

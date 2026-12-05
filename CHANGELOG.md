@@ -3,6 +3,31 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.26.2] — 2026-12-05
+
+### Fixed (code review)
+- `save_assembly_as_part` refuses an output that is open in SolidWorks, a
+  component of the assembly, or the assembly itself; creates the folder;
+  checks the file was really rewritten; opens the result with the before/after
+  title test so an already-open part is never closed; closes it in a `finally`;
+  and reports `verified: false` when it cannot be reopened. `SetSaveFlag` before
+  closing is gone, and the preference restore cannot mask the original error.
+- `insert_part` finds the bodies it brought in from the InsertedPart feature's
+  own faces instead of comparing names (a source body can share a name with an
+  existing one); `configuration` is stripped and the current-part check uses
+  `samefile`.
+- `combine_bodies` copies the bodies for the overlap report before the combine
+  (Operations2 consumes them) and measures the main body as what is left minus
+  the untouched bodies, so a cut that splits the main into several pieces
+  reports the right removed volume. A failed overlap measurement no longer
+  fails the combine; `overlap_mm3` is null when unknown.
+- `recognize_features` uses hidden bodies too, loads FeatureWorks after finding
+  the body, and its errors mention break_import_links for a still-linked body.
+- `break_import_links` prefers IFeature.Is3DInterconnectFeature.
+- Docstrings: rollback is best-effort; recognize's under-defined/failing lists
+  cover the whole part; overlap semantics per operation; exterior_faces parts
+  cannot be inserted.
+
 ## [0.26.1] — 2026-12-05
 
 ### Fixed

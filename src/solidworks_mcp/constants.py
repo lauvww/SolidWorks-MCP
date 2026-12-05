@@ -22,6 +22,7 @@ SW_END_COND_UP_TO_NEXT = 11
 # swBodyType_e
 SW_BODY_SOLID = 0
 SW_BODY_SHEET = 1
+SW_BODY_INTERSECT = 15901  # swBodyOperationType_e
 
 # swFeatureError_e: what IFeature.GetErrorCode2 reports, for the codes a tool meets
 FEATURE_ERRORS = {
