@@ -14,9 +14,12 @@ All functions here must be called on the thread that owns the COM apartment
 (see com_worker.ComWorker).
 """
 
-import pythoncom
-import win32com.client
-from win32com.client import gencache
+try:
+    import pythoncom
+    import win32com.client
+    from win32com.client import gencache
+except ImportError:  # off Windows the server still starts and lists its tools
+    pythoncom = win32com = gencache = None
 
 from .errors import SolidWorksError
 
@@ -81,6 +84,8 @@ def connect():
     Raises SolidWorksError with a readable message if SolidWorks is not running.
     """
     global _mod
+    if win32com is None:
+        raise SolidWorksError("SolidWorks COM is only available on Windows with pywin32 installed.")
     try:
         raw = win32com.client.GetActiveObject("SldWorks.Application")
     except pythoncom.com_error as exc:

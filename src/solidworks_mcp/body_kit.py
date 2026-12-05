@@ -6,6 +6,9 @@ from . import binding
 from .constants import SW_BODY_INTERSECT, SW_BODY_SOLID
 from .errors import SolidWorksError
 from .units import m_to_mm
+from . import binding
+from .constants import SW_BODY_SOLID
+from .errors import SolidWorksError
 
 
 def _part_bodies(s) -> list:
@@ -113,3 +116,15 @@ def _solid_bodies(s, part) -> list:
     if not isinstance(bodies, (list, tuple)):
         bodies = [bodies]
     return [binding.wrap(body, s._mod.IBody2) for body in bodies]
+
+# --- session operations -----------------------------------------------------
+
+def _solid_body(s, visible_only: bool = True):
+    """The first solid body of the current part (early-bound IBody2)."""
+    part = s._require_part()
+    bodies = part.GetBodies2(SW_BODY_SOLID, visible_only)
+    if not bodies:
+        raise SolidWorksError("No solid body; build geometry first (e.g. add_box).")
+    if not isinstance(bodies, (list, tuple)):
+        bodies = [bodies]
+    return binding.wrap(bodies[0], s._mod.IBody2)
