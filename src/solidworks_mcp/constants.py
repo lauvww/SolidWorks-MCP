@@ -21,6 +21,7 @@ SW_END_COND_UP_TO_NEXT = 11
 
 # swBodyType_e
 SW_BODY_SOLID = 0
+SW_BODY_SHEET = 1
 
 # swFeatureError_e: what IFeature.GetErrorCode2 reports, for the codes a tool meets
 FEATURE_ERRORS = {
@@ -201,6 +202,15 @@ SW_FULLY_CONSTRAINED = 3
 SW_OVER_DEFINED = 4
 SKETCH_STATUSES = {1: "status unknown", 2: "under defined", 3: "fully defined", 4: "over defined",
                    5: "no solution", 6: "invalid solution", 7: "autosolve off"}
+
+# swUserPreferenceIntegerValue_e.swSaveAssemblyAsPartOptions and
+# swSaveAsmAsPartOptions_e (swconst.tlb): how File > Save As > Part converts.
+SW_SAVE_ASM_AS_PART_PREFERENCE = 201
+SW_SAVE_ASM_AS_PART_MODES = {
+    "all": 1,                    # every component, as bodies
+    "exterior_components": 2,    # only the components you can see from outside
+    "exterior_faces": 3,         # a surface body of the outside faces
+}
 
 # swInsertPartOptions_e (IPartDoc.InsertPart3), read from the installed
 # swconst.tlb: what Insert > Part brings in from the source part.

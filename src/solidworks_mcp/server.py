@@ -369,7 +369,10 @@ async def combine_bodies(operation: str, main: str, tools: list | None = None, n
 
     operation 'add' joins the tools to main, 'subtract' cuts them out of it,
     'common' keeps only what main shares with them. tools: body names, every
-    other body by default. Returns mass properties and the bodies left.
+    other body by default. Returns mass properties and the bodies left, the
+    volumes before and after (removed_mm3 for subtract: what the cut took out)
+    and, per tool body, its volume and the volume it shared with main
+    (overlap_mm3, with the box of that shared region) -- what each body cut.
     """
     return await _call(_session.combine_bodies, operation, main, tools, name)
 
@@ -386,7 +389,7 @@ async def insert_part(path: str, configuration: str = "", break_link: bool = Fal
     change in the source part rebuilds here; break_link=True copies the bodies
     with no link. planes also brings the source's reference planes. Only
     .sldprt files; import a STEP with open_part and save it first. The source is
-    read from disk.
+    read from disk. inserted lists each body that came in, with volume and box.
     """
     return await _call(_session.insert_part, path, configuration, break_link, planes)
 
@@ -1344,6 +1347,21 @@ async def open_assembly(path: str, allow_large: bool = False) -> dict:
     30 MB unless allow_large=True (it can outlast the 2-minute call limit).
     """
     return await _call(_session.open_assembly, path, allow_large)
+
+
+@mcp.tool()
+async def save_assembly_as_part(output: str, mode: str = "all") -> dict:
+    """Save the current assembly as one part (File > Save As > Part).
+
+    mode 'all' turns every component into a body of one multi-body part -- the
+    four cores of an assembly become one part -- 'exterior_components' keeps
+    only the components visible from outside, 'exterior_faces' saves the
+    outside faces as surface bodies. The assembly stays open; the new .sldprt
+    is opened too (its bodies are in the result). A STEP holding an assembly is
+    first opened with open_assembly, then saved here; the part can then go into
+    another part with insert_part and be combined.
+    """
+    return await _call(_session.save_assembly_as_part, output, mode)
 
 
 @mcp.tool()

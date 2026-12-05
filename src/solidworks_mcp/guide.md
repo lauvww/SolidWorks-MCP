@@ -232,6 +232,14 @@ stray drag in SolidWorks can change the part.
   of the core or joins them. Linked by default (a change in the source rebuilds
   here); `break_link=True` copies the bodies with no link. Save the source
   first: it is read from disk.
+- **An assembly, made one part**: `save_assembly_as_part(output, mode="all")`
+  is File > Save As > Part on the current assembly: every component becomes a
+  body of one multi-body part (the four cores of a core assembly become four
+  bodies), `exterior_components` keeps only the visible ones, `exterior_faces`
+  writes the outside faces as surface bodies. A STEP that holds an assembly is
+  opened with `open_assembly` first, then saved here; the result lists the
+  bodies and their total volume. That part then goes into another part with
+  `insert_part` and is cut or joined with `combine_bodies`.
 - **A shape from two views**: extrude the front view, then cut the side view
   with `cut_profile_through_plane(..., keep_inside=True)`: everything outside
   the side outline goes, and what is left matches both views.

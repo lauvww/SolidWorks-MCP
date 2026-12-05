@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.26.0] — 2026-12-05
+
+### Added
+- `save_assembly_as_part(output, mode="all")` saves the current assembly as one
+  part (File > Save As > Part). `all` turns every component into a body of a
+  multi-body part, `exterior_components` keeps the components visible from
+  outside, `exterior_faces` saves the outside faces as surface bodies. The part
+  is opened once to report its bodies and total volume, then closed. A STEP
+  holding an assembly goes through `open_assembly` first; the resulting .sldprt
+  is what `insert_part` can put into another part.
+
 ## [0.25.0] — 2026-12-05
 
 ### Added

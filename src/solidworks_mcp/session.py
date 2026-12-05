@@ -38,9 +38,12 @@ from .constants import (
     FW_CREATE_ALLOW_FAIL,
     FW_RECOGNITION_OPTIONS,
     IMPORT_FORMATS,
+    SW_BODY_SHEET,
     SW_INSERT_PART_BREAK_LINK,
     SW_INSERT_PART_PLANES,
     SW_INSERT_PART_SOLIDS,
+    SW_SAVE_ASM_AS_PART_MODES,
+    SW_SAVE_ASM_AS_PART_PREFERENCE,
     LENGTH_UNITS,
     MATE_TYPES,
     MCP_MATERIAL_DATABASE,
@@ -6465,9 +6468,36 @@ class SolidWorksSession:
         return {"ok": True, "feature": feature.Name, "path": abs_path,
                 "configuration": configuration or "(default)", "linked": not break_link,
                 "inserted_bodies": [body.Name for body in inserted],
-                "bodies": [{"name": body.Name,
-                            "volume_mm3": round(body.GetMassProperties(1.0)[3] * 1e9, 4)}
+                "inserted": [{"name": body.Name, "volume_mm3": round(self._body_volume(body), 4),
+                              "bounding_box_mm": self._body_box(body)} for body in inserted],
+                "bodies": [{"name": body.Name, "volume_mm3": round(self._body_volume(body), 4)}
                            for body in bodies]}
+
+    @staticmethod
+    def _body_volume(body) -> float:
+        """A body's volume in mm3."""
+        return float(body.GetMassProperties(1.0)[3] * 1e9)
+
+    def _body_overlap(self, main, tool):
+        """What main and tool share, measured on transient bodies: volume and box.
+
+        IBody2.Operations2 is a body-level boolean that leaves the model alone.
+        Returns None when the two do not intersect (or the check fails).
+        """
+        try:
+            pieces = main.Operations2(15901, tool)  # swBodyOperationType_e: SWBODYINTERSECT
+        except pythoncom.com_error:
+            return None
+        if not pieces:
+            return None
+        if not isinstance(pieces, (list, tuple)):
+            pieces = [pieces]
+        bodies = [binding.wrap(piece, self._mod.IBody2) for piece in pieces]
+        volume = sum(self._body_volume(body) for body in bodies)
+        if volume <= 0:
+            return None
+        return {"volume_mm3": round(volume, 4),
+                "bounding_box_mm": self._joined_box([self._body_box(body) for body in bodies])}
 
     def combine_bodies(self, operation: str, main: str, tools: list | None = None, name: str = "Combine") -> dict:
         """Combine solid bodies of the part into `main` (a list_bodies name):
@@ -6487,6 +6517,8 @@ class SolidWorksSession:
         if unknown or not names:
             raise SolidWorksError(f"Give other bodies of the part to combine with '{main}' "
                                   f"(there are: {', '.join(bodies)}; got {names}).")
+        volumes_before = {body_name: self._body_volume(body) for body_name, body in bodies.items()}
+        overlaps = {body_name: self._body_overlap(bodies[main], bodies[body_name]) for body_name in names}
         model.ClearSelection2(True)
         # the list holds the main body too: add and common fail without it (verified)
         feat_mgr = binding.wrap(model.FeatureManager, self._mod.IFeatureManager)
@@ -6497,7 +6529,23 @@ class SolidWorksSession:
         if combined is None:
             raise SolidWorksError(f"SolidWorks could not {key} {', '.join(names)} and '{main}': do they overlap?")
         result = self._finish_feature(combined, name, combined=[main, *names])
-        result["bodies"] = [body.Name for body in self._part_bodies()]
+        remaining = self._part_bodies()
+        before = sum(volumes_before.values())
+        after = sum(self._body_volume(body) for body in remaining)
+        result["volumes"] = {
+            "before_mm3": round(before, 4),
+            "after_mm3": round(after, 4),
+            "change_mm3": round(after - before, 4),
+        }
+        if key == "subtract":
+            result["volumes"]["removed_mm3"] = round(before - after, 4)
+        result["tools_detail"] = [
+            {"name": body_name,
+             "volume_mm3": round(volumes_before[body_name], 4),
+             "overlap_mm3": overlaps[body_name]["volume_mm3"] if overlaps[body_name] else 0.0,
+             "overlap_box_mm": overlaps[body_name]["bounding_box_mm"] if overlaps[body_name] else None}
+            for body_name in names]
+        result["bodies"] = [body.Name for body in remaining]
         return result
 
     def split_body(self, plane: str, name: str = "Split") -> dict:
@@ -7158,6 +7206,68 @@ class SolidWorksSession:
             raise SolidWorksError(f"Could not open the assembly: {abs_path}")
         self._model = model
         return {"ok": True, "title": model.GetTitle(), "path": abs_path}
+
+    def save_assembly_as_part(self, output: str, mode: str = "all") -> dict:
+        """Save the current assembly as one part (File > Save As > Part).
+
+        mode: 'all' turns every component into a body of one multi-body part;
+        'exterior_components' keeps only components visible from outside;
+        'exterior_faces' saves the outside faces as surface bodies. This is how
+        an assembly (or a STEP imported with open_assembly) becomes a single
+        .sldprt that insert_part can put into another part and combine.
+        """
+        model = self._require_model()
+        if int(model.GetType()) != SW_DOC_ASSEMBLY:
+            raise SolidWorksError(
+                "save_assembly_as_part works on the current assembly. Open it with open_assembly "
+                "first (a STEP holding an assembly is imported that way).")
+        key = str(mode).strip().lower().replace("-", "_")
+        if key not in SW_SAVE_ASM_AS_PART_MODES:
+            raise SolidWorksError(f"mode must be one of {sorted(SW_SAVE_ASM_AS_PART_MODES)} (got '{mode}').")
+        abs_path = os.path.abspath(output)
+        if os.path.splitext(abs_path)[1].lower() != ".sldprt":
+            raise SolidWorksError("output must be a .sldprt path (the part to write).")
+        sw = self._ensure()
+        previous = sw.GetUserPreferenceIntegerValue(SW_SAVE_ASM_AS_PART_PREFERENCE)
+        sw.SetUserPreferenceIntegerValue(SW_SAVE_ASM_AS_PART_PREFERENCE, SW_SAVE_ASM_AS_PART_MODES[key])
+        try:
+            extension = binding.wrap(model.Extension, self._mod.IModelDocExtension)
+            raw = extension.SaveAs(abs_path, 0, 1, None, 0, 0)  # current version, silent
+        finally:
+            sw.SetUserPreferenceIntegerValue(SW_SAVE_ASM_AS_PART_PREFERENCE, previous)
+        if isinstance(raw, tuple):
+            saved = bool(raw[0])
+            errors = int(raw[1] or 0) if len(raw) > 1 else 0
+            warnings = int(raw[2] or 0) if len(raw) > 2 else 0
+        else:
+            saved, errors, warnings = bool(raw), 0, 0
+        if not saved or errors:
+            raise SolidWorksError(
+                f"SolidWorks could not save the assembly as a part (errors {errors}, warnings {warnings}). "
+                "Check that the assembly has solid components and the folder is writable.")
+        part = next((binding.wrap(doc, self._mod.IModelDoc2) for doc in self._open_documents()
+                     if os.path.normcase(os.path.abspath(doc.GetPathName() or "")) == os.path.normcase(abs_path)),
+                    None)
+        opened_here = False
+        if part is None:
+            # open it once to check what came out, then close it again
+            loaded = sw.OpenDoc6(abs_path, SW_DOC_PART, 1, "", 0, 0)
+            loaded = loaded[0] if isinstance(loaded, tuple) else loaded
+            part = binding.wrap(loaded, self._mod.IModelDoc2) if loaded is not None else None
+            opened_here = part is not None
+        result = {"ok": True, "path": abs_path, "mode": key, "errors": errors, "warnings": warnings}
+        if part is not None:
+            part_doc = binding.wrap(part, self._mod.IPartDoc)
+            solids = [binding.wrap(body, self._mod.IBody2) for body in part_doc.GetBodies2(SW_BODY_SOLID, False) or ()]
+            sheets = [binding.wrap(body, self._mod.IBody2) for body in part_doc.GetBodies2(SW_BODY_SHEET, False) or ()]
+            result["solid_bodies"] = len(solids)
+            result["sheet_bodies"] = len(sheets)
+            result["bodies"] = [body.Name for body in [*solids, *sheets]]
+            result["volume_mm3"] = round(sum(self._body_volume(body) for body in solids), 4)
+            if opened_here:
+                part.SetSaveFlag()
+                sw.CloseDoc(part.GetTitle())
+        return result
 
     def save_assembly(self, path: str) -> dict:
         """Save the current assembly to a native .sldasm file (silent)."""
