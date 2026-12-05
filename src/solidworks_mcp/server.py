@@ -401,6 +401,28 @@ async def insert_part(path: str, configuration: str = "", break_link: bool = Fal
 
 
 @mcp.tool()
+async def delete_bodies(bodies: list, name: str = "DeleteBody") -> dict:
+    """Delete solid bodies by name (list_bodies names), as one Delete Body feature.
+
+    For bodies that came in with insert_part but cannot be combined away (no
+    overlap with the part, or the wrong leftover). At least one body must
+    remain. Returns the bodies left.
+    """
+    return await _call(_session.delete_bodies, bodies, name)
+
+
+@mcp.tool()
+async def keep_bodies(bodies: list, name: str = "KeepBody") -> dict:
+    """Keep only the named solid bodies and delete every other one.
+
+    The inverse of delete_bodies: after inserting several parts, name what the
+    result needs (the core, the blank) and the rest goes. Keeping every body is
+    a no-op. Returns the bodies left.
+    """
+    return await _call(_session.keep_bodies, bodies, name)
+
+
+@mcp.tool()
 async def split_body(plane: str, name: str = "Split") -> dict:
     """Split the part's body in two along a plane (front/top/right or a plane by name).
 

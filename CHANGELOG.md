@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.27.0] — 2026-12-05
+
+### Added
+- `delete_bodies(bodies)` deletes solid bodies by list_bodies name as one
+  Delete Body feature (IFeatureManager.InsertDeleteBody2): for inserted bodies
+  that cannot be combined away because they do not overlap the part. At least
+  one body must remain.
+- `keep_bodies(bodies)` keeps only the named bodies and deletes every other
+  one, the inverse of delete_bodies: name the core and the blank, drop the
+  rest. Keeping every body is a no-op.
+
 ## [0.26.2] — 2026-12-05
 
 ### Fixed (code review)

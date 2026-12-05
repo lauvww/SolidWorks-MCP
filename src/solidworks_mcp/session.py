@@ -6614,6 +6614,56 @@ class SolidWorksSession:
         result["bodies"] = [body.Name for body in remaining]
         return result
 
+    def _delete_keep_bodies(self, bodies, keep: bool, name: str) -> dict:
+        """Delete the named bodies, or keep only them (Delete/Keep Body feature)."""
+        model = self._require_model()
+        self._require_part()
+        existing = {body.Name: body for body in self._part_bodies()}
+        names = [bodies] if isinstance(bodies, str) else list(bodies or ())
+        if not names:
+            raise SolidWorksError("Name the bodies to " + ("keep" if keep else "delete") +
+                                  f" (there are: {', '.join(existing) or 'none'}).")
+        unknown = [body_name for body_name in names if body_name not in existing]
+        if unknown:
+            raise SolidWorksError(f"No body {', '.join(unknown)} (there are: {', '.join(existing)}).")
+        if keep and len(set(names)) == len(existing):
+            return {"ok": True, "feature": None, "note": "All bodies are kept; nothing was deleted.",
+                    "bodies": [body.Name for body in self._part_bodies()]}
+        if not keep and len(set(names)) == len(existing):
+            raise SolidWorksError("That would delete every body; keep at least one.")
+        model.ClearSelection2(True)
+        for body_name in names:
+            if not existing[body_name].Select2(True, None):
+                raise SolidWorksError(f"Could not select body '{body_name}' to "
+                                      + ("keep" if keep else "delete") + " it.")
+        feat_mgr = binding.wrap(model.FeatureManager, self._mod.IFeatureManager)
+        feature = feat_mgr.InsertDeleteBody2(bool(keep))
+        if feature is None:
+            raise SolidWorksError(
+                f"SolidWorks could not {'keep' if keep else 'delete'} "
+                f"{', '.join(names)}; the part is unchanged.")
+        result = self._finish_feature(binding.wrap(feature, self._mod.IFeature), name)
+        result["bodies"] = [body.Name for body in self._part_bodies()]
+        return result
+
+    def delete_bodies(self, bodies, name: str = "DeleteBody") -> dict:
+        """Delete solid bodies by list_bodies name, as one Delete Body feature.
+
+        Use it on bodies that came in with insert_part and cannot be combined
+        away (no overlap with the part): a blank or a flow domain that misses
+        the core. At least one body must remain.
+        """
+        return self._delete_keep_bodies(bodies, False, name)
+
+    def keep_bodies(self, bodies, name: str = "KeepBody") -> dict:
+        """Keep only the named solid bodies and delete every other one.
+
+        The inverse of delete_bodies: after inserting several parts, name the
+        bodies the result needs (the core, the blank) and the rest goes. All
+        bodies being kept is a no-op.
+        """
+        return self._delete_keep_bodies(bodies, True, name)
+
     def split_body(self, plane: str, name: str = "Split") -> dict:
         """Split the part's body in two along a plane (front/top/right or a plane
         by name, such as one add_plane made): two bodies, named in the result,

@@ -231,7 +231,11 @@ stray drag in SolidWorks can change the part.
   placement. Its bodies join `list_bodies`, and `combine_bodies` cuts them out
   of the core or joins them. Linked by default (a change in the source rebuilds
   here); `break_link=True` copies the bodies with no link. Save the source
-  first: it is read from disk.
+  first: it is read from disk. Bodies that came in but cannot be combined away
+  (a blank or flow domain that misses the core) go with `delete_bodies([...])`;
+  `keep_bodies([...])` names what the result needs and deletes every other
+  body. Both are one Delete/Keep Body feature in the tree, so they can be
+  suppressed or deleted later.
 - **An assembly, made one part**: `save_assembly_as_part(output, mode="all")`
   is File > Save As > Part on the current assembly: every component becomes a
   body of one multi-body part (the four cores of a core assembly become four
