@@ -3,6 +3,14 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.26.1] — 2026-12-05
+
+### Fixed
+- `combine_bodies` measures each tool's overlap on temporary body copies:
+  `IBody2.Operations2` fails on the part's own bodies (returns None) and works
+  on `IBody2.Copy()` bodies. The removed volume is now the main body's volume
+  change, not the part total (which also counted the consumed tool body).
+
 ## [0.26.0] — 2026-12-05
 
 ### Added

@@ -6485,9 +6485,12 @@ class SolidWorksSession:
         Returns None when the two do not intersect (or the check fails).
         """
         try:
-            pieces = main.Operations2(15901, tool)  # swBodyOperationType_e: SWBODYINTERSECT
+            # Operations2 works on temporary bodies: copy both first, or it fails
+            main_copy, tool_copy = main.Copy(), tool.Copy()
+            raw = main_copy.Operations2(15901, tool_copy)  # swBodyOperationType_e: SWBODYINTERSECT
         except pythoncom.com_error:
             return None
+        pieces = raw[0] if isinstance(raw, tuple) and len(raw) == 2 else raw
         if not pieces:
             return None
         if not isinstance(pieces, (list, tuple)):
@@ -6530,15 +6533,23 @@ class SolidWorksSession:
             raise SolidWorksError(f"SolidWorks could not {key} {', '.join(names)} and '{main}': do they overlap?")
         result = self._finish_feature(combined, name, combined=[main, *names])
         remaining = self._part_bodies()
-        before = sum(volumes_before.values())
-        after = sum(self._body_volume(body) for body in remaining)
-        result["volumes"] = {
-            "before_mm3": round(before, 4),
-            "after_mm3": round(after, 4),
-            "change_mm3": round(after - before, 4),
-        }
-        if key == "subtract":
-            result["volumes"]["removed_mm3"] = round(before - after, 4)
+        main_before = volumes_before[main]
+        produced = combined.GetBody()
+        main_after = binding.wrap(produced, self._mod.IBody2) if produced is not None else None
+        if main_after is None:
+            main_after = next((body for body in remaining if body.Name == combined.Name), None)
+        main_after_volume = self._body_volume(main_after) if main_after is not None else None
+        volumes = {"main_before_mm3": round(main_before, 4)}
+        if main_after_volume is not None:
+            volumes["main_after_mm3"] = round(main_after_volume, 4)
+            if key == "subtract":
+                volumes["removed_mm3"] = round(main_before - main_after_volume, 4)
+            elif key == "add":
+                volumes["added_mm3"] = round(main_after_volume - main_before, 4)
+            else:
+                volumes["kept_mm3"] = round(main_after_volume, 4)
+                volumes["removed_mm3"] = round(main_before - main_after_volume, 4)
+        result["volumes"] = volumes
         result["tools_detail"] = [
             {"name": body_name,
              "volume_mm3": round(volumes_before[body_name], 4),

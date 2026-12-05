@@ -370,9 +370,10 @@ async def combine_bodies(operation: str, main: str, tools: list | None = None, n
     operation 'add' joins the tools to main, 'subtract' cuts them out of it,
     'common' keeps only what main shares with them. tools: body names, every
     other body by default. Returns mass properties and the bodies left, the
-    volumes before and after (removed_mm3 for subtract: what the cut took out)
-    and, per tool body, its volume and the volume it shared with main
-    (overlap_mm3, with the box of that shared region) -- what each body cut.
+    main body's volume before and after (removed_mm3 for subtract, added_mm3
+    for add: what the operation took out or put in) and, per tool body, its
+    volume and the volume it shared with main (overlap_mm3, with the box of
+    that shared region) -- what each body cut.
     """
     return await _call(_session.combine_bodies, operation, main, tools, name)
 
