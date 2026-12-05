@@ -212,6 +212,12 @@ stray drag in SolidWorks can change the part.
   (negative: outwards); the angle is a dimension, `draft`. Hand calculation
   for a w x h rectangle extruded d with t = tan(draft): w h d - (w + h) t d^2
   + 4/3 t^2 d^3.
+- **A pipe that bends in space**: `add_swept_pipe([[x, y, z], ...], diameter_mm)`
+  takes 3D points and sweeps a circular profile along a 3D spline through them --
+  air passages whose centreline leaves one plane (V1/V2). Corners are rounded by
+  the spline, not sharp; add points to steer a bend. A straight run is exact:
+  pi (d/2)^2 x length. The 2D form (Front-plane points, bend_radius_mm) is
+  unchanged.
 - **Organic shapes**: `add_lofted_solid` takes round sections,
   `{"center_mm": [x, y], "diameter_mm": d}`: a leg thick at the knee and thin
   at the foot, the centres free to wander. Two sections hold

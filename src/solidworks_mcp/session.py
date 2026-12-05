@@ -1884,6 +1884,8 @@ class SolidWorksSession:
             finally:
                 sk.AddToDB = False
             fixed = self._fix_sketch(sk, drawn)
+            length = sum(m_to_mm(binding.wrap(segment, self._mod.ISketchSegment).GetLength())
+                         for segment in drawn)
         finally:
             model.ClearSelection2(True)
             sk.InsertSketch(True)  # close the path sketch
@@ -1893,28 +1895,46 @@ class SolidWorksSession:
             raise SolidWorksError(
                 f"Could not identify the path just drawn (expected 1 new sketch, found {len(new_names)})."
             )
-        return new_names.pop(), fixed
+        return new_names.pop(), {**fixed, "path_length_mm": round(length, 4)}
 
     def add_swept_pipe(self, path_mm: list, diameter_mm: float,
                        bend_radius_mm: float = 0.0, name: str = "Pipe", smooth: bool = False) -> dict:
-        """Sweep a circular profile (pipe/tube/rod) along a 2D path on the Front plane.
+        """Sweep a circular profile (pipe/tube/rod) along a 2D or 3D path.
 
-        path_mm = [[x, y], ...] in mm: the pipe centreline. Interior corners are
-        rounded with bend_radius_mm (required when the path has corners; a 2-point
-        straight path needs none); smooth=True runs a spline through the points
-        instead, a flowing curve without straight stretches. diameter_mm is the
-        outer diameter; the round profile is generated perpendicular to the path
-        automatically. Returns mass properties (volume = pi*(d/2)^2 * path_length)
-        and path_length_mm. Use new_part first.
+        path_mm = [[x, y], ...] in mm on the Front plane, or [[x, y, z], ...] in
+        mm through space: the pipe centreline. A 2D path rounds interior corners
+        with bend_radius_mm (required when it turns; a straight 2-point path needs
+        none) or, with smooth=True, runs a spline through the points. A 3D path
+        is always a smooth spline through its points (bend_radius_mm does not
+        apply). diameter_mm is the outer diameter; the round profile is generated
+        perpendicular to the path automatically. Returns mass properties
+        (volume = pi*(d/2)^2 * path_length) and path_length_mm. Use new_part first.
         """
         model = self._require_model()
         if diameter_mm <= 0:
             raise SolidWorksError(f"diameter must be > 0 (got {diameter_mm}).")
-
-        if smooth:
-            path_name, path = self._draw_spline_path_on_front(model, path_mm)
+        points = []
+        for point in path_mm or ():
+            try:
+                coords = [float(c) for c in point]
+            except (TypeError, ValueError):
+                raise SolidWorksError(f"Each path point must be [x, y] or [x, y, z] in mm (got {point!r}).")
+            if len(coords) not in (2, 3):
+                raise SolidWorksError(f"Each path point must be [x, y] or [x, y, z] in mm (got {point!r}).")
+            points.append(coords)
+        three_d = bool(points) and len(points[0]) == 3
+        if any(len(point) != (3 if three_d else 2) for point in points):
+            raise SolidWorksError("Give every path point as [x, y] or every one as [x, y, z], not a mix.")
+        if three_d:
+            if bend_radius_mm:
+                raise SolidWorksError(
+                    "bend_radius_mm applies to a 2D path; a 3D path is a smooth spline through its "
+                    "points (add points to steer a bend).")
+            path_name, path = self._draw_spline_path_3d(model, points)
+        elif smooth:
+            path_name, path = self._draw_spline_path_on_front(model, points)
         else:
-            path_name, path = self._draw_path_on_front(model, path_mm, bend_radius_mm)
+            path_name, path = self._draw_path_on_front(model, points, bend_radius_mm)
         model.ClearSelection2(True)
         ext = binding.wrap(model.Extension, self._mod.IModelDocExtension)
         if not ext.SelectByID2(path_name, "SKETCH", 0.0, 0.0, 0.0, False, 4, None, 0):  # mark 4 = sweep path
@@ -1946,6 +1966,33 @@ class SolidWorksSession:
                 "(no overlapping bends, radius fits)?"
             )
         return self._finish_feature(pipe, name, **path)
+
+    def _draw_spline_path_3d(self, model, path_mm) -> tuple:
+        """Draw an open 3D spline through [x, y, z] points (a path through space).
+        Returns (the sketch's name, its length)."""
+        pts = [tuple(point) for point in path_mm]
+        if len(pts) < 2 or len(set(pts)) != len(pts):
+            raise SolidWorksError(f"A 3D path needs 2 or more distinct points (got {path_mm}).")
+        model.ClearSelection2(True)
+        before = {feature.Name for feature in self._iter_features()}
+        sk = binding.wrap(model.SketchManager, self._mod.ISketchManager)
+        sk.Insert3DSketch(True)
+        try:
+            spline = sk.CreateSpline(win32com.client.VARIANT(
+                pythoncom.VT_ARRAY | pythoncom.VT_R8,
+                [mm_to_m(c) for point in pts for c in point]))
+            if not spline:
+                raise SolidWorksError("3D spline path failed: CreateSpline returned nothing.")
+            length = m_to_mm(binding.wrap(spline, self._mod.ISketchSegment).GetLength())
+        finally:
+            model.ClearSelection2(True)
+            sk.Insert3DSketch(True)  # close the 3D sketch, also when a point is rejected
+        path = next((feature for feature in self._iter_features()
+                     if feature.Name not in before
+                     and feature.GetTypeName2() in ("3DProfileFeature", "3DSketch")), None)
+        if path is None:
+            raise SolidWorksError("Could not find the 3D path sketch after drawing it.")
+        return path.Name, {"path_length_mm": round(length, 4), "fully_defined": False}
 
     def _draw_spline_path_on_front(self, model, path_mm) -> tuple:
         """Draw an open spline through path_mm on the Front plane, fixed (its
@@ -3174,7 +3221,19 @@ class SolidWorksSession:
         sk = binding.wrap(model.SketchManager, self._mod.ISketchManager)
         sketch = self._open_face_sketch(sk, label)
         try:
-            uv_m = self._plane_points_uv(sketch, points_mm, in_plane, label)
+            if in_plane and str(plane).lower() in ("front", "top", "right"):
+                # [u, v] on a default plane are model coordinates in that plane:
+                # front (x, y), top (x, z), right (y, z). The sketch's own frame
+                # may run v the other way (the Top plane's v is -Z), so map the
+                # model point instead of taking [u, v] as the sketch's (u, v).
+                key = str(plane).lower()
+                model_points = ([[u, v, 0.0] for u, v in points_mm] if key == "front" else
+                                [[u, 0.0, v] for u, v in points_mm] if key == "top" else
+                                [[0.0, u, v] for u, v in points_mm])
+                uv_m = [self._model_to_sketch_uv(sketch, *(mm_to_m(c) for c in point), label)
+                        for point in model_points]
+            else:
+                uv_m = self._plane_points_uv(sketch, points_mm, in_plane, label)
             defined = self._draw_defined_polygon(sk, self._clean_polygon(uv_m), corners)
         finally:
             model.ClearSelection2(True)
@@ -3204,9 +3263,10 @@ class SolidWorksSession:
         """Extrude a polygon sketched on a reference plane, merged with the body.
 
         plane: 'front', 'top', 'right' or a plane by name, such as one add_plane
-        made at an angle. points_mm are 3D [x, y, z] vertices ON that plane
-        (add_plane gives its origin and axes: origin + u x_axis + v y_axis), or
-        all [u, v] in that frame.
+        made at an angle. points_mm are 3D [x, y, z] vertices ON that plane, or
+        all [u, v] in the plane: for 'front' (x, y), 'top' (x, z), 'right'
+        (y, z); for a named plane, its own frame (origin + u x_axis + v y_axis
+        from add_plane).
         depth_mm along the plane's normal, or the other way with reverse=True.
         corner_radii_mm, draft_deg and merge work as for add_extruded_profile.
         Returns mass properties.
@@ -3226,7 +3286,19 @@ class SolidWorksSession:
         sk = binding.wrap(model.SketchManager, self._mod.ISketchManager)
         sketch = self._open_face_sketch(sk, label)
         try:
-            uv_m = self._plane_points_uv(sketch, points_mm, in_plane, label)
+            if in_plane and str(plane).lower() in ("front", "top", "right"):
+                # [u, v] on a default plane are model coordinates in that plane:
+                # front (x, y), top (x, z), right (y, z). The sketch's own frame
+                # may run v the other way (the Top plane's v is -Z), so map the
+                # model point instead of taking [u, v] as the sketch's (u, v).
+                key = str(plane).lower()
+                model_points = ([[u, v, 0.0] for u, v in points_mm] if key == "front" else
+                                [[u, 0.0, v] for u, v in points_mm] if key == "top" else
+                                [[0.0, u, v] for u, v in points_mm])
+                uv_m = [self._model_to_sketch_uv(sketch, *(mm_to_m(c) for c in point), label)
+                        for point in model_points]
+            else:
+                uv_m = self._plane_points_uv(sketch, points_mm, in_plane, label)
             defined = self._draw_defined_polygon(sk, self._clean_polygon(uv_m), corners)
         finally:
             model.ClearSelection2(True)

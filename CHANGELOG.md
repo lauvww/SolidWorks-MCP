@@ -3,6 +3,24 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.28.0] — 2026-12-05
+
+### Added
+- `add_swept_pipe` takes 3D path points ([x, y, z]) as well as the 2D Front-plane
+  form: a circular profile is swept along a 3D spline through them, for air
+  passages whose centreline bends in space (V1/V2). The circular-profile sweep
+  needs no profile sketch, so the pipe is perpendicular to the path at every
+  point. A straight run is exact: pi (d/2)^2 x length. bend_radius_mm applies
+  to the 2D form only; a 3D path is a smooth spline.
+
+### Fixed
+- `add_extruded_profile_on_plane` with [u, v] points on 'front' / 'top' /
+  'right': the pairs are now model coordinates in that plane -- front (x, y),
+  top (x, z), right (y, z). Before, they were taken in the sketch's own frame,
+  where the Top plane's v runs along -Z, so a profile meant for +Z came out at
+  -Z (a horizontal segment at z = 414 landed at -414). Named planes keep their
+  add_plane frame.
+
 ## [0.27.0] — 2026-12-05
 
 ### Added
