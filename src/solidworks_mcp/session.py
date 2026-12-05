@@ -38,6 +38,9 @@ from .constants import (
     FW_CREATE_ALLOW_FAIL,
     FW_RECOGNITION_OPTIONS,
     IMPORT_FORMATS,
+    SW_INSERT_PART_BREAK_LINK,
+    SW_INSERT_PART_PLANES,
+    SW_INSERT_PART_SOLIDS,
     LENGTH_UNITS,
     MATE_TYPES,
     MCP_MATERIAL_DATABASE,
@@ -6418,6 +6421,53 @@ class SolidWorksSession:
         high = [m_to_mm(self._extreme_point(body, [1.0 if i == axis else 0.0 for i in range(3)])[axis])
                 for axis in range(3)]
         return self._joined_box([{"min_mm": [round(v, 4) for v in low], "max_mm": [round(v, 4) for v in high]}])
+
+    def insert_part(self, path: str, configuration: str = "", break_link: bool = False,
+                    planes: bool = False) -> dict:
+        """Insert another part's solid bodies into this part, as Insert > Part does.
+
+        The part comes in at its own origin as a derived feature. By default it
+        stays linked to the source file (a change there rebuilds here);
+        break_link=True copies the bodies instead, with no link. The bodies join
+        this part's body list, so combine_bodies can add, subtract or intersect
+        them. The source is read from disk: save it first if it is open with
+        unsaved changes. Only .sldprt files: an assembly goes into an assembly.
+        """
+        self._require_part()
+        abs_path = os.path.abspath(path)
+        extension = os.path.splitext(abs_path)[1].lower()
+        if extension != ".sldprt":
+            raise SolidWorksError(f"insert_part takes a .sldprt part (got '{extension or 'no extension'}'); "
+                                  "a STEP/IGES file must be imported first (open_part), then saved.")
+        if not os.path.isfile(abs_path):
+            raise SolidWorksError(f"File not found: {abs_path}")
+        current = self._model.GetPathName()
+        if current and os.path.normcase(os.path.abspath(current)) == os.path.normcase(abs_path):
+            raise SolidWorksError("That is the current part: insert a different part.")
+        options = SW_INSERT_PART_SOLIDS | (SW_INSERT_PART_PLANES if planes else 0)
+        if break_link:
+            options |= SW_INSERT_PART_BREAK_LINK
+        before = {body.Name for body in self._part_bodies()}
+        part = binding.wrap(self._model, self._mod.IPartDoc)
+        feature = part.InsertPart3(abs_path, options, configuration)
+        if feature is None:
+            raise SolidWorksError(
+                f"SolidWorks could not insert {os.path.basename(abs_path)}. Check that the part has solid "
+                "bodies, that the configuration name exists, and that it is not the current part.")
+        feature = binding.wrap(feature, self._mod.IFeature)
+        self._model.ForceRebuild3(False)
+        bodies = self._part_bodies()
+        inserted = [body for body in bodies if body.Name not in before]
+        if not inserted:
+            raise SolidWorksError(
+                f"{os.path.basename(abs_path)} brought in no solid body (only surfaces, or the configuration "
+                "has none). Nothing was inserted.")
+        return {"ok": True, "feature": feature.Name, "path": abs_path,
+                "configuration": configuration or "(default)", "linked": not break_link,
+                "inserted_bodies": [body.Name for body in inserted],
+                "bodies": [{"name": body.Name,
+                            "volume_mm3": round(body.GetMassProperties(1.0)[3] * 1e9, 4)}
+                           for body in bodies]}
 
     def combine_bodies(self, operation: str, main: str, tools: list | None = None, name: str = "Combine") -> dict:
         """Combine solid bodies of the part into `main` (a list_bodies name):

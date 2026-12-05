@@ -225,6 +225,13 @@ stray drag in SolidWorks can change the part.
   their overlap; `split_body(plane)` splits the part along a plane, such as
   one from `add_plane`. Faces, edges, fillets and the printability check see
   the first body only: combine the bodies before you work on their faces.
+- **Another part's bodies in this one**: `insert_part(path)` is Insert > Part.
+  The part comes in at its own origin as a derived feature, so parts modelled
+  in one coordinate system (a core, its blank, a flow domain) line up without
+  placement. Its bodies join `list_bodies`, and `combine_bodies` cuts them out
+  of the core or joins them. Linked by default (a change in the source rebuilds
+  here); `break_link=True` copies the bodies with no link. Save the source
+  first: it is read from disk.
 - **A shape from two views**: extrude the front view, then cut the side view
   with `cut_profile_through_plane(..., keep_inside=True)`: everything outside
   the side outline goes, and what is left matches both views.

@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.25.0] — 2026-12-05
+
+### Added
+- `insert_part(path, configuration="", break_link=False, planes=False)` inserts
+  another part's solid bodies into the current part (Insert > Part), at the
+  source's origin, as a derived feature. The bodies join the part's body list,
+  so `combine_bodies` can add, subtract or intersect them: a blank, an exhaust
+  volume or a flow domain cut out of a core. Linked to the source by default
+  (a change there rebuilds here); `break_link=True` copies the bodies with no
+  link. `planes=True` also brings the source's reference planes. Only .sldprt
+  files, read from disk.
+
 ## [0.24.0] — 2026-12-05
 
 ### Added

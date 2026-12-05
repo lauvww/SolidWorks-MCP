@@ -375,6 +375,23 @@ async def combine_bodies(operation: str, main: str, tools: list | None = None, n
 
 
 @mcp.tool()
+async def insert_part(path: str, configuration: str = "", break_link: bool = False,
+                      planes: bool = False) -> dict:
+    """Insert another part's solid bodies into the current part (Insert > Part).
+
+    The part comes in at its own origin as a derived feature, so parts modelled
+    in one coordinate system line up without placement. Its bodies join this
+    part's list: use combine_bodies to add, subtract or intersect them (a blank,
+    a flow domain or an exhaust volume cut out of a core). Linked by default: a
+    change in the source part rebuilds here; break_link=True copies the bodies
+    with no link. planes also brings the source's reference planes. Only
+    .sldprt files; import a STEP with open_part and save it first. The source is
+    read from disk.
+    """
+    return await _call(_session.insert_part, path, configuration, break_link, planes)
+
+
+@mcp.tool()
 async def split_body(plane: str, name: str = "Split") -> dict:
     """Split the part's body in two along a plane (front/top/right or a plane by name).
 

@@ -202,6 +202,13 @@ SW_OVER_DEFINED = 4
 SKETCH_STATUSES = {1: "status unknown", 2: "under defined", 3: "fully defined", 4: "over defined",
                    5: "no solution", 6: "invalid solution", 7: "autosolve off"}
 
+# swInsertPartOptions_e (IPartDoc.InsertPart3), read from the installed
+# swconst.tlb: what Insert > Part brings in from the source part.
+SW_INSERT_PART_SOLIDS = 1
+SW_INSERT_PART_PLANES = 8
+SW_INSERT_PART_COORDINATE_SYSTEM = 256
+SW_INSERT_PART_BREAK_LINK = 512
+
 # FeatureWorks 2025 (FWorks.tlb, fworksapi.chm): the automatic-recognition option
 # bits IFeatureWorksApp.RecognizeFeatureAutomatic takes, and the creation options
 # CreateFeatures takes. The engine needs the sheet-metal bits in the mask to run at
