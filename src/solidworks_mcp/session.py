@@ -29,7 +29,7 @@ import pythoncom
 import win32com.client
 import win32gui
 
-from . import __version__, binding, free_sketch
+from . import __version__, binding, body_kit, feature_kit, free_sketch, selection
 from .constants import (
     FEATURE_ERRORS,
     DRAWING_FORMATS,
@@ -801,82 +801,11 @@ class SolidWorksSession:
     # this used to do -- silently returned the wrong one on any hollow part.
     _FACE_SIDES = ("outer", "inner")
 
-    def _planar_faces_facing(self, faces, target) -> list:
-        """(IFace2, position_mm along `target`) of every PLANAR face facing `target`.
 
-        Non-planar faces (a cylinder left by a hole, a fillet surface) are skipped
-        so every result is a valid sketch base.
-        """
-        tx, ty, tz = target
-        found = []
-        for face_dispatch in faces:
-            face = binding.wrap(face_dispatch, self._mod.IFace2)
-            surface = binding.wrap(face.GetSurface(), self._mod.ISurface)
-            if surface is None or not surface.IsPlane():
-                continue  # only sketch on flat faces
-            nx, ny, nz = face.Normal
-            if nx * tx + ny * ty + nz * tz < 0.999:  # ~2.6 degrees
-                continue
-            box = face.GetBox()  # planar face -> its box centre lies in the plane
-            found.append((face, m_to_mm(sum((box[i] + box[i + 3]) / 2.0 * target[i] for i in range(3)))))
-        return found
 
-    def _pick_planar_face(self, faces, target, side: str):
-        """Extreme PLANAR face along `target`: 'outer' = max, 'inner' = min position.
 
-        Returns (IFace2, position_mm along `target`) or (None, None) if no planar
-        face faces that way.
-        """
-        if side not in self._FACE_SIDES:
-            raise SolidWorksError(f"Unknown face side '{side}'. Use 'outer' or 'inner'.")
-        facing = self._planar_faces_facing(faces, target)
-        if not facing:
-            return None, None
-        return (max if side == "outer" else min)(facing, key=lambda fp: fp[1])
 
-    def _body_faces(self, body) -> list:
-        faces = body.GetFaces()
-        if not faces:
-            return []
-        return list(faces) if isinstance(faces, (list, tuple)) else [faces]
 
-    def _planar_face_by_normal(self, body, target, side: str = "outer"):
-        """The body's outermost (default) or innermost planar face facing `target`."""
-        faces = self._body_faces(body)
-        return self._pick_planar_face(faces, target, side)[0] if faces else None
-
-    def _select_face_through(self, body, normal, side, point_mm, label: str):
-        """Select the planar face facing `normal` that the 3D point lies on.
-
-        A face selector with an explicit ':outer'/':inner' side keeps picking that
-        extreme face; without one the point decides, so a pocket floor or a step
-        between the outermost and innermost face can be sketched on too.
-        """
-        if side is not None:
-            return self._select_planar_face(body, normal, label, side)
-        position = sum(p * n for p, n in zip(point_mm, normal))
-        facing = self._planar_faces_facing(self._body_faces(body), normal)
-        at_level = [f for f, pos in facing if abs(pos - position) <= self._ON_FACE_TOLERANCE_MM]
-        # faces at one height (a top split by a slot): the one the point is on
-        face = min(at_level, key=lambda f: self._off_face_mm(f, point_mm), default=None)
-        if face is None:
-            levels = ", ".join(f"{pos:g}" for pos in sorted({round(pos, 6) for _, pos in facing})) or "none"
-            raise SolidWorksError(
-                f"No planar {label} face through ({', '.join(f'{c:g}' for c in point_mm)}) mm: the faces "
-                f"facing that way lie at {levels} mm along it. Give a point on one of them."
-            )
-        self._model.ClearSelection2(True)
-        if not binding.wrap(face, self._mod.IEntity).Select4(False, None):
-            raise SolidWorksError(f"Could not select the {label} face.")
-        return face
-
-    def _off_face_mm(self, face, point_mm) -> float:
-        """How far the 3D point lies from the face: 0 on it, more beyond its edge
-        or over an opening in it, such as a hole."""
-        nearest = face.GetClosestPointOn(*(mm_to_m(c) for c in point_mm))
-        if not nearest or len(nearest) < 3:
-            raise SolidWorksError("SolidWorks found no nearest point on the face.")
-        return math.dist(point_mm, [m_to_mm(c) for c in nearest[:3]])
 
     _DIRECTIONS = {
         "+x": (1.0, 0.0, 0.0), "-x": (-1.0, 0.0, 0.0),
@@ -884,236 +813,18 @@ class SolidWorksSession:
         "+z": (0.0, 0.0, 1.0), "-z": (0.0, 0.0, -1.0),
     }
 
-    def _parse_direction(self, token: str):
-        """'+z'/'-x'/... -> a unit vector tuple. Raises on an unknown token."""
-        key = (token or "").lower().strip()
-        if key not in self._DIRECTIONS:
-            raise SolidWorksError(f"Unknown direction '{token}'. Use +x/-x/+y/-y/+z/-z.")
-        return self._DIRECTIONS[key]
 
-    @staticmethod
-    def _face_index(selector) -> int | None:
-        """'#5' or '5' -> 5, a face by its list_faces index; a direction -> None."""
-        text = str(selector).strip()
-        digits = text[1:] if text.startswith("#") else text
-        return int(digits) if digits.isdigit() else None
 
-    def _parse_face_selector(self, token: str, default_side: str | None = "outer"):
-        """'+z' or '+z:inner' -> ((0,0,1), 'outer'|'inner'); pure, unit-tested.
 
-        The optional ':inner' suffix asks for the cavity-side face instead of the
-        outside skin, where several faces share the same normal (a shelled box, a
-        room). Without a suffix the side is `default_side`; tools that get a point
-        on the face pass None and let the point pick the face.
-        """
-        text = (token or "").lower().strip()
-        direction, _, side = text.partition(":")
-        side = side.strip() or default_side
-        if side is None:
-            return self._parse_direction(direction), None
-        if side not in self._FACE_SIDES:
-            raise SolidWorksError(
-                f"Unknown face side ':{side}' in '{token}'. Use ':outer' (default) or ':inner'."
-            )
-        return self._parse_direction(direction), side
-
-    def _edge_parallel_to(self, edge_dispatch, target) -> bool:
-        """True if a STRAIGHT edge runs parallel to unit vector `target`.
-
-        Requires the edge's underlying curve to be a line, so arcs left by a
-        fillet/chamfer (open arcs that DO have two vertices) and a hole's circle
-        are never matched, then compares the line direction against `target`.
-        """
-        edge = binding.wrap(edge_dispatch, self._mod.IEdge)
-        curve = binding.wrap(edge.GetCurve(), self._mod.ICurve)
-        if curve is None or not curve.IsLine():
-            return False
-        start = edge.GetStartVertex()
-        end = edge.GetEndVertex()
-        if start is None or end is None:
-            return False
-        p1 = binding.wrap(start, self._mod.IVertex).GetPoint()
-        p2 = binding.wrap(end, self._mod.IVertex).GetPoint()
-        dx, dy, dz = p2[0] - p1[0], p2[1] - p1[1], p2[2] - p1[2]
-        length = (dx * dx + dy * dy + dz * dz) ** 0.5
-        if length < 1e-9:
-            return False
-        dot = abs(dx * target[0] + dy * target[1] + dz * target[2]) / length
-        return dot > 0.999  # ~2.6 degrees
 
     _EDGE_AXES = {"x": (1.0, 0.0, 0.0), "y": (0.0, 1.0, 0.0), "z": (0.0, 0.0, 1.0)}
 
-    @staticmethod
-    def _parse_edge_indices(selector):
-        """Return a list of int indices if `selector` denotes indices, else None.
 
-        Accepts a list/tuple of ints, or a string like '2,5' / '2 5'.
-        """
-        if isinstance(selector, (list, tuple)):
-            return [int(i) for i in selector]
-        text = str(selector).strip()
-        if text and any(c.isdigit() for c in text) and all(c.isdigit() or c in ", " for c in text):
-            return [int(p) for p in text.replace(",", " ").split()]
-        return None
 
-    def _select_edges(self, body, selector="all") -> int:
-        """Append-select body edges matching `selector`; return how many.
 
-        selector: 'all' = every edge; 'x'|'y'|'z' = straight edges parallel to
-        that world axis (for an add_box block, 'z' is the depth edges); a face
-        outline like '+z:outline' (see _select_outline); or explicit indices as
-        [2, 5] or '2,5' (into list_edges order).
-        """
-        edges = body.GetEdges()
-        if not edges:
-            return 0
-        if not isinstance(edges, (list, tuple)):
-            edges = [edges]
-        self._model.ClearSelection2(True)
-        count = 0
 
-        indices = self._parse_edge_indices(selector)
-        if indices is not None:
-            for idx in indices:
-                if idx < 0 or idx >= len(edges):
-                    raise SolidWorksError(f"Edge index {idx} is out of range (0..{len(edges) - 1}).")
-                if binding.wrap(edges[idx], self._mod.IEntity).Select4(True, None):
-                    count += 1
-            return count
 
-        feature = re.fullmatch(r"feature:(.+)", str(selector).strip(), re.IGNORECASE)
-        if feature:
-            return self._select_feature_edges(feature.group(1).strip())
-        sel = str(selector).lower().replace(" ", "")
-        outline = re.fullmatch(r"([+-][xyz]):outline", sel)
-        if outline:
-            return self._select_outline(body, outline.group(1))
-        if sel != "all" and sel not in self._EDGE_AXES:
-            raise SolidWorksError(
-                f"Unknown edge selector '{selector}'. Use 'all', 'x'/'y'/'z', a face outline like "
-                "'+z:outline', a feature's edges like 'feature:Boss', or indices like '2,5'."
-            )
-        target = self._EDGE_AXES.get(sel)
-        for edge_dispatch in edges:
-            if target is not None and not self._edge_parallel_to(edge_dispatch, target):
-                continue
-            if binding.wrap(edge_dispatch, self._mod.IEntity).Select4(True, None):
-                count += 1
-        return count
 
-    def _select_feature_edges(self, name: str) -> int:
-        """Append-select every edge of the faces feature `name` made: rounding them
-        all at once gives a boss or a rib the soft look of a moulded part."""
-        feature = self._history_feature(name)
-        extension = binding.wrap(self._model.Extension, self._mod.IModelDocExtension)
-        seen, count = set(), 0
-        for face in feature.GetFaces() or ():
-            for edge in binding.wrap(face, self._mod.IFace2).GetEdges() or ():
-                key = bytes(extension.GetPersistReference3(edge))  # one edge, two faces: select it once
-                if key in seen:
-                    continue
-                seen.add(key)
-                if binding.wrap(edge, self._mod.IEntity).Select4(True, None):
-                    count += 1
-        if not count:
-            raise SolidWorksError(f"Feature '{name}' has no edges to round.")
-        return count
-
-    def _select_outline(self, body, direction: str) -> int:
-        """Select the outer loop of the outermost planar face facing `direction`:
-        its outline, without the edges of holes and pockets inside it."""
-        face = self._planar_face_by_normal(body, self._parse_direction(direction), "outer")
-        if face is None:
-            raise SolidWorksError(f"No planar {direction} face to take the outline of.")
-        loops = [binding.wrap(loop, self._mod.ILoop2) for loop in binding.wrap(face, self._mod.IFace2).GetLoops() or ()]
-        outer = next((loop for loop in loops if loop.IsOuter()), None)
-        if outer is None:
-            raise SolidWorksError(f"The {direction} face has no outer loop.")
-        count = 0
-        for edge in outer.GetEdges() or ():
-            if binding.wrap(edge, self._mod.IEntity).Select4(True, None):
-                count += 1
-        return count
-
-    def _finish_feature(self, feature, name: str, **extra) -> dict:
-        """Name a freshly created feature, rebuild, and build the result dict.
-
-        Shared tail for the feature builders. `rebuild_ok` mirrors set_dimension
-        so the agent can tell when a feature was created but the rebuild failed.
-        """
-        try:
-            feature.Name = name
-        except pythoncom.com_error:
-            pass  # naming is best-effort; we read the real name back below
-        rebuilt_ok = bool(self._model.ForceRebuild3(False))
-        return {
-            "ok": True,
-            "feature": feature.Name,
-            "rebuild_ok": rebuilt_ok,
-            **extra,
-            "mass_properties": self.get_mass_properties()["mass_properties"],
-        }
-
-    @staticmethod
-    def _with_depth(result: dict, depth_mm) -> dict:
-        """Name a blind cut's depth among its dimensions; a through-all cut has none."""
-        if depth_mm is not None:
-            result["dimensions"]["depth"] = f"D1@{result['feature']}"
-        return result
-
-    def _extrude_sketch(self, depth_mm: float | None, name: str, sketch: dict, hint: str = "",
-                        role: str = "depth", reverse: bool = False, draft_deg: float = 0.0,
-                        merge: bool = True, end_face=None) -> dict:
-        """Extrude the sketch just closed (it stays selected) depth_mm along its
-        normal (reverse: the other way), merged with the body; finish the
-        feature and name its depth. depth_mm None runs up to the next face of
-        the part instead, or up to end_face when given, ending on its shape,
-        with no depth to name.
-
-        Shared by every boss. `sketch` is the _define_sketch result, `role` the
-        depth's name among the dimensions, `hint` what to check when it fails.
-        draft_deg tapers the walls inwards as they rise (negative: outwards) and
-        is named 'draft'; merge=False keeps the result a body of its own, named
-        in the result's 'body'.
-        """
-        bodies_before = {body.Name for body in self._part_bodies()}
-        feat_mgr = binding.wrap(self._model.FeatureManager, self._mod.IFeatureManager)
-        up_to_next = depth_mm is None
-        if end_face is not None:
-            data = binding.wrap(binding.wrap(self._model.SelectionManager, self._mod.ISelectionMgr).CreateSelectData(),
-                                self._mod.ISelectData)
-            data.Mark = 1
-            if not binding.wrap(end_face, self._mod.IEntity).Select4(True, data):
-                raise SolidWorksError("Could not select the face to extrude up to.")
-        end = SW_END_COND_BLIND if not up_to_next else SW_END_COND_UP_TO_SURFACE if end_face else SW_END_COND_UP_TO_NEXT
-        extrude = feat_mgr.FeatureExtrusion3(
-            True, False, reverse,      # Sd (single dir), Flip, Dir
-            end, 0,                    # T1, T2 (end conditions)
-            0.0 if up_to_next else mm_to_m(depth_mm), 0.0,  # D1 (depth), D2
-            bool(draft_deg), False,    # Dchk1 (draft), Dchk2
-            draft_deg < 0, False,      # Ddir1 (outward), Ddir2
-            math.radians(abs(draft_deg)), 0.0,  # Dang1, Dang2 (draft, radians)
-            False, False,              # OffsetReverse1, OffsetReverse2
-            False, False,              # TranslateSurface1, TranslateSurface2
-            bool(merge),               # Merge
-            True,                      # UseFeatScope
-            True,                      # UseAutoSelect
-            SW_START_SKETCH_PLANE,     # T0 (start condition)
-            0.0,                       # StartOffset
-            False,                     # FlipStartOffset
-        )
-        if extrude is None:
-            raise SolidWorksError(f"FeatureExtrusion3 failed (None). {hint}".strip())
-        result = self._finish_feature(extrude, name, **sketch)
-        if not up_to_next:
-            result["dimensions"][role] = f"D1@{result['feature']}"
-        if draft_deg:
-            feature = binding.wrap(extrude, self._mod.IFeature)
-            result["dimensions"]["draft"] = next(d["name"] for d in self._dimension_entries(feature)
-                                                 if d["unit"] == "deg")
-        if not merge:
-            [result["body"]] = [body.Name for body in self._part_bodies() if body.Name not in bodies_before]
-        return result
 
     def add_box(self, width_mm: float, height_mm: float, depth_mm: float,
                 name: str = "BlockExtrude") -> dict:
@@ -1149,405 +860,28 @@ class SolidWorksSession:
         result["depth_dimension"] = result["dimensions"]["depth"]
         return result
 
-    @staticmethod
-    def _clean_polygon(points_mm) -> list:
-        """Distinct polygon vertices as tuples, [x, y] or [x, y, z]; pure (no COM), unit-testable.
 
-        Drops coincident consecutive points and a trailing point equal to the
-        first (so open and explicitly-closed rings both work). Raises if fewer
-        than 3 distinct vertices remain.
-        """
-        def same(a, b):
-            return all(abs(p - q) < 1e-9 for p, q in zip(a, b))
 
-        cleaned = []
-        for point in points_mm:
-            p = tuple(float(c) for c in point)
-            if not cleaned or not same(p, cleaned[-1]):
-                cleaned.append(p)
-        if len(cleaned) >= 2 and same(cleaned[0], cleaned[-1]):
-            cleaned.pop()  # drop an explicit closing point
-        if len(cleaned) < 3:
-            raise SolidWorksError(
-                f"A profile needs at least 3 distinct points (got {len(cleaned)})."
-            )
-        return cleaned
 
-    def _loft_section(self, section):
-        """A loft profile: a cleaned polygon, or a checked round section
-        {"center_mm": [x, y], "diameter_mm": d}; pure, unit-tested."""
-        if not isinstance(section, dict):
-            return self._clean_polygon(section)
-        try:
-            (cx, cy), diameter = section["center_mm"], float(section["diameter_mm"])
-            centre = (float(cx), float(cy))
-        except (KeyError, TypeError, ValueError):
-            raise SolidWorksError(f'A round section is {{"center_mm": [x, y], "diameter_mm": d}} (got {section}).') from None
-        if diameter <= 0:
-            raise SolidWorksError(f"A round section needs a diameter > 0 (got {diameter}).")
-        return {"center_mm": centre, "diameter_mm": diameter}
 
-    @staticmethod
-    def _loft_start(section) -> tuple:
-        """Where a loft profile starts: +x on a round section, else the first
-        vertex; pure, unit-tested."""
-        if isinstance(section, dict):
-            (cx, cy), diameter = section["center_mm"], section["diameter_mm"]
-            return cx + diameter / 2, cy
-        return tuple(section[0])
 
-    @staticmethod
-    def _check_draft(draft_deg) -> None:
-        if not -90.0 < draft_deg < 90.0:
-            raise SolidWorksError(f"draft_deg must be between -90 and 90 (got {draft_deg}).")
 
-    @staticmethod
-    def _turned_points(points_mm, rotate_deg, about_mm) -> list:
-        """[x, y] points turned rotate_deg counterclockwise about about_mm (the
-        origin when None); pure, unit-tested."""
-        if not rotate_deg:
-            return points_mm
-        try:
-            cx, cy = (0.0, 0.0) if about_mm is None else (float(about_mm[0]), float(about_mm[1]))
-            pts = [(float(p[0]), float(p[1])) for p in points_mm]
-        except (TypeError, ValueError, IndexError):
-            raise SolidWorksError(f"rotate_deg turns [x, y] points about [x, y] (got about_mm={about_mm}).") from None
-        c, s = math.cos(math.radians(rotate_deg)), math.sin(math.radians(rotate_deg))
-        return [[cx + c * (x - cx) - s * (y - cy), cy + s * (x - cx) + c * (y - cy)] for x, y in pts]
 
-    @staticmethod
-    def _corner_groups(corner_radii_mm, count: int) -> list:
-        """[(radius_mm, [corner indices]), ...] in corner order; pure (no COM), unit-tested.
 
-        corner_radii_mm is None, one radius for every corner, or one per vertex
-        (0 = sharp). Corners with the same radius share one dimension, the way
-        vertices at the same x share one, so they form one group.
-        """
-        if corner_radii_mm is None:
-            return []
-        radii = ([float(corner_radii_mm)] * count if isinstance(corner_radii_mm, (int, float))
-                 else [float(r) for r in corner_radii_mm])
-        if len(radii) != count:
-            raise SolidWorksError(
-                f"corner_radii_mm has {len(radii)} values for {count} corners: give one radius for all "
-                "corners, or one per vertex (0 = sharp)."
-            )
-        if any(r < 0 for r in radii):
-            raise SolidWorksError(f"Corner radii must be >= 0 (got {radii}).")
-        groups = {}
-        for i, radius in enumerate(radii):
-            if radius > 0:
-                groups.setdefault(radius, []).append(i)
-        if groups and count > MAX_DIMENSIONED_VERTICES:
-            raise SolidWorksError(
-                f"Corner radii need a profile of at most {MAX_DIMENSIONED_VERTICES} points (this one has "
-                f"{count}): larger profiles are fixed, not dimensioned."
-            )
-        return sorted(groups.items(), key=lambda group: group[1][0])
 
-    @staticmethod
-    def _check_corner_radii(points, groups) -> None:
-        """Fail before SolidWorks does; pure (no COM), unit-tested.
 
-        A rounded corner sets its arc back r / tan(angle / 2) along both edges,
-        so each needs a real corner and each edge room for the arcs at both its
-        ends. Lengths and angles hold in 2D sketch and 3D model points alike.
-        """
-        n = len(points)
-        setback = {}
-        for radius, corners in groups:
-            for i in corners:
-                here = points[i]
-                u = [p - h for p, h in zip(points[i - 1], here)]
-                w = [p - h for p, h in zip(points[(i + 1) % n], here)]
-                cos = sum(a * b for a, b in zip(u, w)) / (math.hypot(*u) * math.hypot(*w))
-                angle = math.acos(max(-1.0, min(1.0, cos)))
-                if angle < 1e-6 or angle > math.pi - 1e-6:
-                    raise SolidWorksError(f"Corner {i} cannot be rounded: its edges are in line.")
-                setback[i] = radius / math.tan(angle / 2)
-        for i in range(n):
-            j = (i + 1) % n
-            need = setback.get(i, 0.0) + setback.get(j, 0.0)
-            length = math.dist(points[i], points[j])
-            if need and need > length - 1e-6:
-                raise SolidWorksError(
-                    f"Edge {i}-{j} is {length:g} mm long, but the corner radii at its ends need "
-                    f"{need:g} mm of it. Use smaller radii."
-                    + (" Arcs that would meet merge into one, which the corners cannot keep: for a "
-                       "circle use add_disc, for round ends add_extruded_slot, for any outline add_sketch with "
-                       "tangent arcs." if need < length + 1e-6 else "")
-                )
 
-    @staticmethod
-    def _round_polyline(points_mm, radius_mm) -> list:
-        """Open polyline with filleted interior corners; pure (no COM), unit-testable.
 
-        Returns drawable segments in mm: ("line", (x1,y1), (x2,y2)) or
-        ("arc", (cx,cy), (sx,sy), (ex,ey), direction) where direction is +1 (CCW)
-        or -1 (CW). Each interior corner is replaced by a tangent arc of radius
-        radius_mm. A straight 2-point path needs no radius; a path with corners
-        requires radius_mm > 0. Raises if the radius does not fit a segment.
-        """
-        clean = []
-        for p in points_mm:
-            q = (float(p[0]), float(p[1]))
-            if not clean or abs(q[0] - clean[-1][0]) > 1e-9 or abs(q[1] - clean[-1][1]) > 1e-9:
-                clean.append(q)
-        if len(clean) < 2:
-            raise SolidWorksError(f"A path needs at least 2 distinct points (got {len(clean)}).")
-        if len(clean) == 2:
-            return [("line", clean[0], clean[1])]
-        if radius_mm <= 0:
-            raise SolidWorksError("bend_radius must be > 0 for a path with corners.")
 
-        # Pass 1: fillet geometry per interior corner that genuinely turns.
-        corners = []
-        for i in range(1, len(clean) - 1):
-            a, v, b = clean[i - 1], clean[i], clean[i + 1]
-            ax, ay = a[0] - v[0], a[1] - v[1]
-            bx, by = b[0] - v[0], b[1] - v[1]
-            la, lb = math.hypot(ax, ay), math.hypot(bx, by)
-            ax, ay, bx, by = ax / la, ay / la, bx / lb, by / lb
-            theta = math.acos(max(-1.0, min(1.0, ax * bx + ay * by)))
-            if abs(theta - math.pi) < 1e-6:
-                continue  # collinear straight-through: no corner to round
-            if theta < 1e-6:
-                raise SolidWorksError(
-                    f"The path doubles back on itself at point {i}; a sweep path cannot fold back 180 degrees."
-                )
-            setback = radius_mm / math.tan(theta / 2.0)
-            if setback > la - 1e-9 or setback > lb - 1e-9:
-                raise SolidWorksError(f"bend_radius {radius_mm} is too large for the segment at point {i}.")
-            t_in = (v[0] + ax * setback, v[1] + ay * setback)
-            t_out = (v[0] + bx * setback, v[1] + by * setback)
-            bisx, bisy = ax + bx, ay + by
-            lbis = math.hypot(bisx, bisy)
-            dist_c = radius_mm / math.sin(theta / 2.0)
-            c = (v[0] + bisx / lbis * dist_c, v[1] + bisy / lbis * dist_c)
-            cross = (t_in[0] - c[0]) * (t_out[1] - c[1]) - (t_in[1] - c[1]) * (t_out[0] - c[0])
-            corners.append({"i": i, "setback": setback, "t_in": t_in, "t_out": t_out,
-                            "c": c, "dir": 1 if cross > 0 else -1})
 
-        # Pass 2: two corners sharing a segment must not both eat past its length.
-        # Use the distance between corner VERTICES (collinear points between them
-        # were skipped and consume no setback).
-        for prev, nxt in zip(corners, corners[1:]):
-            shared = math.dist(clean[prev["i"]], clean[nxt["i"]])
-            if prev["setback"] + nxt["setback"] > shared - 1e-9:
-                raise SolidWorksError(
-                    f"bend_radius {radius_mm} is too large: the bends at points {prev['i']} and {nxt['i']} "
-                    "overlap on the segment between them."
-                )
 
-        # Pass 3: emit segments, skipping any zero-length connecting line.
-        segs = []
-        cur = clean[0]
-        for corner in corners:
-            if math.dist(cur, corner["t_in"]) > 1e-9:
-                segs.append(("line", cur, corner["t_in"]))
-            segs.append(("arc", corner["c"], corner["t_in"], corner["t_out"], corner["dir"]))
-            cur = corner["t_out"]
-        segs.append(("line", cur, clean[-1]))
-        return segs
 
-    @staticmethod
-    def _draw_polyline(sk, pts_m, closed: bool = True) -> list:
-        """Draw CreateLine segments through 2D points in METRES; return the lines.
 
-        The sketch must already be open; segment i runs from point i to i+1,
-        and the last back to the first when closed. Shared by the +Z polygon
-        path and the any-face path (which supplies transformed sketch
-        coordinates). Drawn with AddToDB: otherwise SolidWorks' automatic
-        relations snap a nearly horizontal/vertical segment, which silently
-        moves a point and makes a closing segment fail outright. That leaves
-        every relation to _define_sketch.
-        """
-        n = len(pts_m)
-        lines = []
-        sk.AddToDB = True
-        try:
-            for i in range(n if closed else n - 1):
-                x1, y1 = pts_m[i]
-                x2, y2 = pts_m[(i + 1) % n]
-                line = sk.CreateLine(x1, y1, 0.0, x2, y2, 0.0)
-                if not line:
-                    raise SolidWorksError(f"Could not create line segment {i}.")
-                lines.append(line)
-        finally:
-            sk.AddToDB = False
-        return lines
 
-    @staticmethod
-    def _draw_circle(sk, u_m, v_m, radius_m):
-        """A circle in the open sketch, drawn with AddToDB: else SolidWorks'
-        inference snaps a centre near an axis or another sketch onto it (a hole
-        0.75 mm below the x axis landed on it, verified)."""
-        sk.AddToDB = True
-        try:
-            circle = sk.CreateCircleByRadius(u_m, v_m, 0.0, radius_m)
-        finally:
-            sk.AddToDB = False
-        if not circle:
-            raise SolidWorksError("Circle sketch failed: CreateCircleByRadius returned nothing.")
-        return circle
 
-    @staticmethod
-    def _draw_centerline(sk, x1_m, y1_m, x2_m, y2_m):
-        """A revolve axis, drawn like _draw_polyline so no automatic relation lands on it."""
-        sk.AddToDB = True
-        try:
-            axis = sk.CreateCenterLine(x1_m, y1_m, 0.0, x2_m, y2_m, 0.0)
-        finally:
-            sk.AddToDB = False
-        if not axis:
-            raise SolidWorksError("Could not create the revolve axis (centerline).")
-        return axis
 
-    def _origin_point(self):
-        """The model origin as a sketch point, found via the tree (language-independent)."""
-        for feat in self._iter_features():
-            if feat.GetTypeName2() == "OriginProfileFeature":
-                points = binding.wrap(feat.GetSpecificFeature2(), self._mod.ISketch).GetSketchPoints2()
-                if points:
-                    return binding.wrap(points[0], self._mod.ISketchPoint)
-        raise SolidWorksError("The part has no origin point to dimension the sketch from.")
 
-    def _open_sketch_definer(self, sk):
-        sketch = binding.wrap(sk.ActiveSketch, self._mod.ISketch)
-        if sketch is None:
-            raise SolidWorksError("No open sketch to define.")
-        return sketch, SketchDefiner(self._model, self._mod, sk, sketch, self._origin_point())
 
-    def _define_sketch(self, sk, lines=(), circles=(), names=None) -> dict:
-        """Fully define the open sketch (see sketch_constraints).
-
-        Returns {'dimensions': {role: 'name@Sketch3'}, 'fully_defined': bool},
-        ready to merge into a tool result.
-        """
-        sketch, definer = self._open_sketch_definer(sk)
-        u0, v0, _ = self._sketch_coords(sketch, 0.0, 0.0, 0.0)  # the origin, projected
-        dims = definer.define(lines, circles, names, (m_to_mm(u0), m_to_mm(v0)))
-        return {"dimensions": dims, "fully_defined": definer.fully_defined()}
-
-    def _fix_sketch(self, sk, segments) -> dict:
-        """Freeze the open sketch's segments: for paths and splines, which have no
-        dimensions worth editing. Same result shape as _define_sketch."""
-        _, definer = self._open_sketch_definer(sk)
-        definer.fix(segments)
-        return {"dimensions": {}, "fully_defined": definer.fully_defined()}
-
-    def _sketch_closed_polygon(self, sk, points_mm, corner_radii_mm=None) -> dict:
-        """Open a sketch, draw a closed polygon from [x, y] points (mm) and define it.
-
-        Tolerant of open and explicitly-closed rings (see _clean_polygon);
-        corner_radii_mm rounds its corners (see _round_corners). Returns the
-        _define_sketch result.
-        """
-        points = self._clean_polygon(points_mm)
-        corners = self._profile_corners(points, corner_radii_mm)
-        sk.InsertSketch(True)
-        try:
-            return self._draw_defined_polygon(sk, [(mm_to_m(x), mm_to_m(y)) for x, y in points], corners)
-        finally:
-            self._model.ClearSelection2(True)
-            sk.InsertSketch(True)  # close the sketch, also when drawing failed
-
-    def _profile_corners(self, points_mm, corner_radii_mm) -> tuple:
-        """Check a profile's corner radii before any sketch opens, so a refused
-        radius leaves nothing behind. Returns (vertex count, corner groups)."""
-        points = self._clean_polygon(points_mm)
-        groups = self._corner_groups(corner_radii_mm, len(points))
-        self._check_corner_radii(points, groups)
-        return len(points), groups
-
-    def _draw_defined_polygon(self, sk, polygon_m, corners) -> dict:
-        """Draw the cleaned polygon (sketch coordinates, metres) in the open
-        sketch, fully define it and round its corners."""
-        count, groups = corners
-        if groups and len(polygon_m) != count:
-            raise SolidWorksError(
-                "Two profile points lie within a micrometre of each other: remove one, so each corner "
-                "radius lands on its own corner."
-            )
-        lines = self._draw_polyline(sk, polygon_m)
-        return self._round_corners(sk, lines, groups, self._define_sketch(sk, lines))
-
-    def _round_corners(self, sk, lines, groups, defined: dict) -> dict:
-        """Round corners of the open, fully defined polygon with sketch fillets.
-
-        Each corner keeps its dimensions as a virtual sharp. One fillet call per
-        group of equal radii: SolidWorks gives it one radius dimension and ties
-        the group with equal relations. Returns `defined` plus that dimension,
-        named 'radius' when every rounded corner shares it, else 'r<i>' after
-        the group's first corner.
-        """
-        if not groups:
-            return defined
-        sketch = binding.wrap(sk.ActiveSketch, self._mod.ISketch)
-        corners = [binding.wrap(binding.wrap(line, self._mod.ISketchLine).GetStartPoint2(), self._mod.ISketchPoint)
-                   for line in lines]
-        dimensions = dict(defined["dimensions"])
-        for radius, indices in groups:
-            radii_before = {d.GetNameForSelection() for d in self._radius_dimensions(sketch)}
-            arcs_before = self._arc_count(sketch)
-            self._model.ClearSelection2(True)
-            if not all(corners[i].Select4(k > 0, None) for k, i in enumerate(indices)):
-                raise SolidWorksError(f"Could not select corner(s) {indices} to round.")
-            if sk.CreateFillet(mm_to_m(radius), SW_CONSTRAINED_CORNER_KEEP) is None:
-                raise SolidWorksError(f"SolidWorks could not round corner(s) {indices} with R{radius:g}.")
-            rounded = self._arc_count(sketch) - arcs_before
-            new = [d for d in self._radius_dimensions(sketch) if d.GetNameForSelection() not in radii_before]
-            if rounded != len(indices) or len(new) != 1:
-                raise SolidWorksError(
-                    f"Rounding corner(s) {indices} with R{radius:g} gave {rounded} arc(s) and {len(new)} "
-                    "radius dimension(s); expected one arc per corner and one dimension."
-                )
-            role = "radius" if len(groups) == 1 else f"r{indices[0]}"
-            new[0].Name = role
-            dimensions[role] = new[0].GetNameForSelection()
-        self._model.ClearSelection2(True)
-        return {"dimensions": dimensions, "fully_defined": sketch.GetConstrainedStatus() == SW_FULLY_CONSTRAINED}
-
-    def _radius_dimensions(self, sketch) -> list:
-        """The sketch's radius dimensions (IDimension), found through their relations."""
-        relations = binding.wrap(sketch.RelationManager, self._mod.ISketchRelationManager)
-        found = []
-        for relation_dispatch in relations.GetRelations(SW_RELATIONS_ALL) or ():
-            relation = binding.wrap(relation_dispatch, self._mod.ISketchRelation)
-            if relation.GetRelationType() == SW_CONSTRAINT_RADIUS:
-                display = binding.wrap(relation.GetDisplayDimension(), self._mod.IDisplayDimension)
-                found.append(binding.wrap(display.GetDimension2(0), self._mod.IDimension))
-        return found
-
-    def _arc_count(self, sketch) -> int:
-        return sum(1 for segment in sketch.GetSketchSegments() or ()
-                   if binding.wrap(segment, self._mod.ISketchSegment).GetType() == SW_SKETCH_ARC)
-
-    def _open_face_sketch(self, sk, face: str):
-        """Open a sketch on the already-selected face and return it (never None).
-
-        Callers must close it in a `finally`: a sketch left open after a rejected
-        point makes the NEXT InsertSketch close it instead of opening a new one,
-        so one loud failure would break the following operation too.
-        """
-        sk.InsertSketch(True)
-        sketch = binding.wrap(sk.ActiveSketch, self._mod.ISketch)
-        if sketch is None:
-            raise SolidWorksError(
-                f"Could not open a sketch on the {face} face (InsertSketch gave no active sketch). "
-                "Was a sketch left open by an earlier failed operation?"
-            )
-        return sketch
-
-    def _select_planar_face(self, body, normal, label: str, side: str = "outer"):
-        """Select the outermost (default) or innermost planar face facing `normal`."""
-        face = self._planar_face_by_normal(body, normal, side)
-        if face is None:
-            raise SolidWorksError(f"No planar {label} face found.")
-        self._model.ClearSelection2(True)
-        if not binding.wrap(face, self._mod.IEntity).Select4(False, None):
-            raise SolidWorksError(f"Could not select the {label} face.")
-        return face
 
     def add_extruded_profile(self, points_mm: list, depth_mm: float,
                              name: str = "Extrude", corner_radii_mm=None, rotate_deg: float = 0.0,
@@ -2026,25 +1360,6 @@ class SolidWorksSession:
             raise SolidWorksError(f"Could not identify the path just drawn (found {len(new_names)} new sketches).")
         return new_names.pop(), {**fixed, "path_length_mm": round(length, 4)}
 
-    @staticmethod
-    def _require_path_starts_along_x(path_mm) -> None:
-        """Fail-fast: a swept-profile path must start at the origin heading +X.
-
-        The cross-section sits on the Right plane (normal +X), so the path's start
-        tangent must be +X for the profile to be perpendicular to it. Pure helper.
-        """
-        raw = [(float(x), float(y)) for x, y in path_mm]
-        if len(raw) < 2:
-            raise SolidWorksError("path needs at least 2 points.")
-        p0 = raw[0]
-        p1 = next((p for p in raw[1:] if abs(p[0] - p0[0]) > 1e-9 or abs(p[1] - p0[1]) > 1e-9), None)
-        if p1 is None:
-            raise SolidWorksError("path needs at least 2 distinct points.")
-        if math.hypot(p0[0], p0[1]) > 1e-6:
-            raise SolidWorksError("path must start at the origin (0,0).")
-        dx, dy = p1[0] - p0[0], p1[1] - p0[1]
-        if dx / math.hypot(dx, dy) < 1.0 - 1e-6:  # start tangent not +X
-            raise SolidWorksError("path must start along +X (first segment pointing +X).")
 
     def add_swept_profile(self, profile_mm: list, path_mm: list,
                           bend_radius_mm: float = 0.0, name: str = "Sweep",
@@ -2266,23 +1581,6 @@ class SolidWorksSession:
             break
         raise SolidWorksError(f"The sketch '{name}' starts with no line or arc to loft from.")
 
-    @staticmethod
-    def _rib_material_reversed(start, end, toward) -> bool:
-        """Whether InsertRib must reverse its material side to grow toward `toward`.
-
-        SolidWorks grows a rib to the RIGHT of start->end (viewed from +Z), so a
-        toward point on the left needs ReverseMaterialDir. Pure, unit-tested.
-        """
-        dx, dy = end[0] - start[0], end[1] - start[1]
-        length = math.hypot(dx, dy)
-        if length < 1e-9:
-            raise SolidWorksError("The rib line has zero length: start and end coincide.")
-        side = dx * (toward[1] - start[1]) - dy * (toward[0] - start[0])  # > 0: left
-        if abs(side) / length < 1e-6:
-            raise SolidWorksError(
-                "toward_mm lies on the rib line; pick a point on the side to fill."
-            )
-        return side > 0
 
     def add_rib(self, start_mm: list, end_mm: list, toward_mm: list, thickness_mm: float,
                 z_mm: float, name: str = "Rib") -> dict:
@@ -2453,20 +1751,7 @@ class SolidWorksSession:
     _EDGE_POINT_TOLERANCE_MM = 0.01
     _THREAD_DIAMETER_TOLERANCE_MM = 0.01
 
-    @staticmethod
-    def _parse_thread_size(size) -> tuple:
-        """(diameter, pitch) in mm from an ISO metric size like 'M10x1.5'; pure."""
-        match = re.fullmatch(r"M(\d+(?:\.\d+)?)x(\d+(?:\.\d+)?)", str(size))
-        if not match:
-            raise SolidWorksError(
-                f"Unknown thread size '{size}'. Use ISO metric notation like 'M10x1.5' or 'M3x0.5'."
-            )
-        return float(match.group(1)), float(match.group(2))
 
-    @staticmethod
-    def _thread_minor_diameter(diameter_mm, pitch_mm) -> float:
-        """ISO basic minor diameter D1 = D - 2 * 5*sqrt(3)/16 * P (ISO 724); pure."""
-        return diameter_mm - 5 * math.sqrt(3) / 8 * pitch_mm
 
     def _circular_edges_at(self, x_mm, y_mm, z_mm) -> list:
         """(raw edge, radius in mm) of every circular edge centred on (x, y, z) mm."""
@@ -2575,22 +1860,6 @@ class SolidWorksSession:
     }
     _WIZARD_THREADS = ("cosmetic", "modeled")
 
-    @staticmethod
-    def _wizard_values(kind: str, fit: int, through: bool) -> list:
-        """HoleWizard5's Value1..Value12 for `kind`; -1 means 'from the standard'.
-
-        Found by trial on SOLIDWORKS 2026, each vector verified by a volume test:
-        a plain hole cut through all fails unless its unused values are 0, while a
-        tapped hole given zeros cuts garbage. A tapped hole keeps its cosmetic
-        thread: without one SolidWorks mills the threaded length at the major
-        diameter.
-        """
-        if kind == "tapped":
-            thread_end = 1.0 if through else 0.0  # swWzdHoleThreadEndCondition_e
-            return [-1.0] * 6 + [float(SW_COSMETIC_THREAD_WITH_CALLOUT), thread_end] + [-1.0] * 4
-        if kind == "clearance":
-            return [float(fit)] + [0.0 if through else -1.0] * 11
-        return [-1.0, -1.0, -1.0, float(fit)] + [-1.0] * 8  # counterbore/countersink: fit is Value4
 
     def _coarse_thread_size(self, size: str) -> str:
         """'M3' -> 'M3x0.5': the coarse (largest) pitch the Metric Tap library has."""
@@ -2756,143 +2025,14 @@ class SolidWorksSession:
             result.update(thread=threaded["thread"], mass_properties=threaded["mass_properties"])
         return result
 
-    def _sketch_coords(self, sketch, x_m, y_m, z_m):
-        """A 3D model point (m) in the sketch's own coordinates (u, v, w), in m.
 
-        Via ISketch.ModelToSketchTransform; w is the distance off the sketch
-        plane. The point must be a proper SAFEARRAY VARIANT -- a plain Python
-        list is mis-marshalled by CreatePoint.
-        """
-        xform = binding.wrap(sketch.ModelToSketchTransform, self._mod.IMathTransform)
-        mathutil = binding.wrap(self._sw.GetMathUtility(), self._mod.IMathUtility)
-        coords = win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, [x_m, y_m, z_m])
-        p = binding.wrap(mathutil.CreatePoint(coords), self._mod.IMathPoint)
-        return binding.wrap(p.MultiplyTransform(xform), self._mod.IMathPoint).ArrayData
 
-    @staticmethod
-    def _plane_point_size(points_mm) -> int:
-        """2 for points [u, v] in a plane's own frame, 3 for [x, y, z] on it.
-        Checked before any sketch opens: [u, v] given where [x, y, z] was
-        read took SolidWorks down."""
-        sizes = {len(p) if isinstance(p, (list, tuple)) and all(isinstance(c, (int, float)) for c in p) else 0
-                 for p in points_mm}
-        if len(sizes) != 1 or sizes.pop() not in (2, 3):
-            raise SolidWorksError(f"Give the points all as [u, v] on the plane or all as [x, y, z] on it, in mm "
-                                  f"(got {points_mm}).")
-        return len(points_mm[0])
 
-    def _plane_points_uv(self, sketch, points_mm, in_plane: bool, label: str) -> list:
-        """The points as the open sketch's (u, v) in metres: [u, v] are that
-        already (the frame add_plane and add_sketch give); [x, y, z] must lie on the plane."""
-        if in_plane:
-            return [(mm_to_m(u), mm_to_m(v)) for u, v in points_mm]
-        return [self._model_to_sketch_uv(sketch, *(mm_to_m(c) for c in p), label) for p in points_mm]
 
-    def _model_to_sketch_uv(self, sketch, x_m, y_m, z_m, face):
-        """Map a 3D model point (m) to the active sketch's local 2D (u, v) (m).
 
-        The point must LIE on the sketch's face: local[2] is its perpendicular
-        distance to the face plane, which we reject past _ON_FACE_TOLERANCE_MM so
-        an off-face point fails fast instead of being silently projected onto the
-        face (which would place the feature at the wrong spot). `face` names the
-        face in the error.
-        """
-        local = self._sketch_coords(sketch, x_m, y_m, z_m)
-        off_mm = m_to_mm(local[2])
-        if abs(off_mm) > self._ON_FACE_TOLERANCE_MM:
-            raise SolidWorksError(
-                f"Point ({m_to_mm(x_m):g}, {m_to_mm(y_m):g}, {m_to_mm(z_m):g}) mm is not "
-                f"on the {face} face: it is {off_mm:.3f} mm off the face. Give a "
-                f"point on the face (the perpendicular distance must be ~0)."
-            )
-        return local[0], local[1]
 
-    def _open_sketch_on_face(self, face: str, point_mm):
-        """Select the face -- the one through point_mm unless the selector names a
-        side -- and open a sketch on it. Returns (sketch manager, open sketch)."""
-        sk, sketch, _ = self._open_sketch_on_face_of(face, point_mm)
-        return sk, sketch
 
-    def _open_sketch_on_face_of(self, face: str, point_mm):
-        """As _open_sketch_on_face, and the face itself: (sketch manager, sketch, face)."""
-        body = self._solid_body()
-        normal, side = self._parse_face_selector(face, default_side=None)
-        picked = self._select_face_through(body, normal, side, point_mm, face)
-        sk = binding.wrap(self._model.SketchManager, self._mod.ISketchManager)
-        return sk, self._open_face_sketch(sk, face), picked
 
-    def _sketch_circle_on_face(self, face: str, diameter_mm: float, x_mm: float, y_mm: float, z_mm: float,
-                               from_edges: bool = False) -> dict:
-        """A fully defined circle on the face through (x, y, z); the sketch is
-        closed again. from_edges dimensions its centre from the face's nearest
-        straight edges instead of the origin, so it follows them."""
-        before = {f.Name for f in self._history()}
-        sk, sketch, picked = self._open_sketch_on_face_of(face, (x_mm, y_mm, z_mm))
-        try:
-            try:
-                u, v = self._model_to_sketch_uv(sketch, mm_to_m(x_mm), mm_to_m(y_mm),
-                                                mm_to_m(z_mm), face)
-                circle = self._draw_circle(sk, u, v, mm_to_m(diameter_mm / 2.0))
-                if not from_edges:
-                    # x/y are the face sketch's own horizontal/vertical directions
-                    return self._define_sketch(sk, circles=[circle], names={("x", 0): "x", ("y", 0): "y"})
-                return self._define_from_edges(sk, sketch, circle, picked, face)
-            finally:
-                self._model.ClearSelection2(True)
-                sk.InsertSketch(True)  # close the sketch, also when the point is rejected
-        except SolidWorksError:
-            if from_edges:
-                self._remove_features_since(before)  # a refused from_edges leaves no sketch behind
-            raise
-
-    def _define_from_edges(self, sk, sketch, circle, face_dispatch, label: str) -> dict:
-        """Define a circle by its diameter and its centre's distances to the
-        nearest straight edge of the face along each sketch axis."""
-        _, definer = self._open_sketch_definer(sk)
-        arc = binding.wrap(circle, self._mod.ISketchArc)
-        centre = binding.wrap(arc.GetCenterPoint2(), self._mod.ISketchPoint)
-        nearest = {}  # axis -> (distance, edge, its end points in model mm)
-        for dispatch in binding.wrap(face_dispatch, self._mod.IFace2).GetEdges() or ():
-            edge = binding.wrap(dispatch, self._mod.IEdge)
-            curve = binding.wrap(edge.GetCurve(), self._mod.ICurve)
-            if curve is None or not curve.IsLine():
-                continue
-            ends = [binding.wrap(v, self._mod.IVertex).GetPoint() for v in (edge.GetStartVertex(), edge.GetEndVertex())]
-            (u1, v1, _), (u2, v2, _) = (self._sketch_coords(sketch, *p) for p in ends)
-            # an edge along the sketch's v axis fixes x (u), one along u fixes y (v)
-            for axis, across, along, place in (("x", abs(u2 - u1), abs(v2 - v1), u1), ("y", abs(v2 - v1), abs(u2 - u1), v1)):
-                if across < 1e-9 < along:
-                    distance = abs(place - (centre.X if axis == "x" else centre.Y))
-                    if distance < nearest.get(axis, (float("inf"),))[0]:
-                        nearest[axis] = (distance, dispatch, [[round(m_to_mm(c), 4) for c in p] for p in ends])
-        missing = [axis for axis in ("x", "y") if axis not in nearest]
-        if missing:
-            raise SolidWorksError(f"from_edges needs a straight edge on the {label} face along each sketch axis; "
-                                  f"there is none to measure {' and '.join(missing)} from. Leave from_edges out "
-                                  "to dimension from the origin.")
-        dims = {"diameter": definer._diameter(arc, "diameter")}
-        for axis, add in (("x", self._model.AddHorizontalDimension2), ("y", self._model.AddVerticalDimension2)):
-            entity = binding.wrap(nearest[axis][1], self._mod.IEntity)
-            dims[axis] = definer.dimension_to(add, centre, entity, axis)
-        return {"dimensions": dims, "fully_defined": definer.fully_defined(),
-                "measured_from": {axis: {"edge_mm": nearest[axis][2]} for axis in ("x", "y")}}
-
-    def _sketch_polygon_on_face(self, face: str, points_mm, corner_radii_mm=None) -> dict:
-        """A fully defined polygon through 3D points on the face, its corners
-        rounded by corner_radii_mm; the sketch is closed again."""
-        if not points_mm:
-            raise SolidWorksError("No profile points given.")
-        corners = self._profile_corners(points_mm, corner_radii_mm)
-        sk, sketch = self._open_sketch_on_face(face, points_mm[0])
-        try:
-            uv_m = [self._model_to_sketch_uv(sketch, mm_to_m(p[0]), mm_to_m(p[1]),
-                                             mm_to_m(p[2]), face)
-                    for p in points_mm]
-            # x/y dimensions run along the face sketch's own axes
-            return self._draw_defined_polygon(sk, self._clean_polygon(uv_m), corners)
-        finally:
-            self._model.ClearSelection2(True)
-            sk.InsertSketch(True)  # close the sketch, also when a point is rejected
 
     def add_hole_on_face(self, diameter_mm: float, face: str, x_mm: float, y_mm: float, z_mm: float,
                          depth_mm: float | None = None, name: str = "Hole", from_edges: bool = False) -> dict:
@@ -6486,10 +5626,6 @@ class SolidWorksSession:
 
     _BODY_OPERATIONS = {"add": 15903, "subtract": 15902, "common": 15901}  # swBodyOperationType_e
 
-    def _part_bodies(self) -> list:
-        """The current part's solid bodies (IBody2), in SolidWorks' order."""
-        bodies = binding.wrap(self._model, self._mod.IPartDoc).GetBodies2(SW_BODY_SOLID, False) or ()
-        return [binding.wrap(body, self._mod.IBody2) for body in bodies]
 
     @_reads_only
     def list_bodies(self) -> dict:
@@ -6502,13 +5638,6 @@ class SolidWorksSession:
                         "bounding_box_mm": self._body_box(body)})
         return {"ok": True, "count": len(out), "bodies": out}
 
-    def _body_box(self, body) -> dict:
-        """A body's tight box in part coordinates (mm), from its extreme points."""
-        low = [m_to_mm(self._extreme_point(body, [-1.0 if i == axis else 0.0 for i in range(3)])[axis])
-               for axis in range(3)]
-        high = [m_to_mm(self._extreme_point(body, [1.0 if i == axis else 0.0 for i in range(3)])[axis])
-                for axis in range(3)]
-        return self._joined_box([{"min_mm": [round(v, 4) for v in low], "max_mm": [round(v, 4) for v in high]}])
 
     @staticmethod
     def _same_path(first: str, second: str) -> bool:
@@ -6582,39 +5711,8 @@ class SolidWorksSession:
                 "bodies": [{"name": body.Name, "volume_mm3": round(self._body_volume(body), 4)}
                            for body in bodies]}
 
-    @staticmethod
-    def _body_volume(body) -> float:
-        """A body's volume in mm3."""
-        return float(body.GetMassProperties(1.0)[3] * 1e9)
 
-    def _body_overlap(self, main, tool):
-        """What main and tool share: volume and box, or None if it cannot be measured."""
-        try:
-            return self._overlap_of_copies(main.Copy(), tool.Copy())
-        except Exception:  # noqa: BLE001 - a report must never fail the combine
-            return None
 
-    def _overlap_of_copies(self, main_copy, tool_copy):
-        """What two temporary bodies share (Operations2 needs temporary bodies).
-
-        Returns {'volume_mm3': 0.0} when they do not intersect, None when the
-        measurement fails.
-        """
-        try:
-            raw = main_copy.Operations2(SW_BODY_INTERSECT, tool_copy)
-            pieces = raw[0] if isinstance(raw, tuple) and len(raw) == 2 else raw
-            if not pieces:
-                return {"volume_mm3": 0.0, "bounding_box_mm": None}
-            if not isinstance(pieces, (list, tuple)):
-                pieces = [pieces]
-            bodies = [binding.wrap(piece, self._mod.IBody2) for piece in pieces]
-            volume = sum(self._body_volume(body) for body in bodies)
-            if volume <= 0:
-                return {"volume_mm3": 0.0, "bounding_box_mm": None}
-            return {"volume_mm3": round(volume, 4),
-                    "bounding_box_mm": self._joined_box([self._body_box(body) for body in bodies])}
-        except Exception:  # noqa: BLE001
-            return None
 
     def combine_bodies(self, operation: str, main: str, tools: list | None = None, name: str = "Combine") -> dict:
         """Combine solid bodies of the part into `main` (a list_bodies name):
@@ -7660,43 +6758,8 @@ class SolidWorksSession:
             f"Component '{name}' not found. Present: {[c.Name2 for c in comps]}."
         )
 
-    def _component_box(self, comp) -> dict | None:
-        """The component's tight bounding box in ASSEMBLY coordinates (mm), or
-        None when it holds no solid material (suppressed, or surfaces only).
 
-        IComponent2.GetBox boxes the component's own box, turned with it: too
-        big for a rotated round or slanted part (an arm was reported reaching
-        y = 0 while it ended at -4.7). So each solid body's extreme points along
-        the assembly axes are found in its part's frame and mapped through that
-        part's transform; a sub-assembly joins the boxes of its parts.
-        """
-        return self._joined_box([self._part_box(part) for part in self._solid_parts(comp)])
 
-    def _part_box(self, part) -> dict | None:
-        bodies = self._solid_bodies(part)
-        if not bodies:
-            return None
-        rotation, shift, scale = self._frame(part)
-        low, high = [math.inf] * 3, [-math.inf] * 3
-        for body in bodies:
-            for axis in range(3):
-                for sign in (1.0, -1.0):
-                    # the assembly axis seen from the part: row `axis` of R (R transposed)
-                    point = self._extreme_point(body, [sign * c for c in rotation[axis]])
-                    coordinate = scale * sum(r * p for r, p in zip(rotation[axis], point)) + shift[axis]
-                    low[axis], high[axis] = min(low[axis], coordinate), max(high[axis], coordinate)
-        return self._joined_box([{"min_mm": [round(m_to_mm(v), 4) for v in low],
-                                  "max_mm": [round(m_to_mm(v), 4) for v in high]}])
-
-    @staticmethod
-    def _joined_box(boxes) -> dict | None:
-        """The box around `boxes` (min_mm / max_mm); None entries hold nothing."""
-        boxes = [box for box in boxes if box]
-        if not boxes:
-            return None
-        low = [min(box["min_mm"][axis] for box in boxes) for axis in range(3)]
-        high = [max(box["max_mm"][axis] for box in boxes) for axis in range(3)]
-        return {"min_mm": low, "max_mm": high, "size_mm": [round(h - l, 4) for l, h in zip(low, high)]}
 
     def _nested_components(self, comps) -> list:
         """The components and everything inside them, at any depth."""
@@ -7729,12 +6792,6 @@ class SolidWorksSession:
                 parts.append(part)
         return parts
 
-    def _solid_bodies(self, part) -> list:
-        """The part component's solid bodies (part coordinates)."""
-        bodies = part.GetBodies2(SW_BODY_SOLID) or ()
-        if not isinstance(bodies, (list, tuple)):
-            bodies = [bodies]
-        return [binding.wrap(body, self._mod.IBody2) for body in bodies]
 
     def _frame(self, comp):
         """(rotation rows, shift in m, scale) of the component's transform, whose
@@ -7742,13 +6799,6 @@ class SolidWorksSession:
         data = self._transform_data(comp)
         return [[data[col * 3 + row] for col in range(3)] for row in range(3)], data[9:12], data[12]
 
-    @staticmethod
-    def _extreme_point(body, direction) -> tuple:
-        """The body's point furthest along `direction` (its own coordinates, m)."""
-        result = body.GetExtremePoint(*direction)
-        if not isinstance(result, tuple) or len(result) < 3 or (len(result) == 4 and not result[0]):
-            raise SolidWorksError(f"SolidWorks found no extreme point of a body (got {result!r}).")
-        return result[-3:]
 
     def _component_entry(self, comp) -> dict:
         entry = {
@@ -8640,3 +7690,69 @@ class SolidWorksSession:
         """Bounding box of the whole assembly (min/max/size in mm)."""
         self._require_assembly()
         return {"ok": True, "bounding_box_mm": self._bounding_box()}
+
+    # --- shared helpers, implemented in selection / body_kit / feature_kit ---
+    _planar_faces_facing = selection._planar_faces_facing
+    _pick_planar_face = selection._pick_planar_face
+    _body_faces = selection._body_faces
+    _planar_face_by_normal = selection._planar_face_by_normal
+    _select_face_through = selection._select_face_through
+    _off_face_mm = selection._off_face_mm
+    _parse_direction = selection._parse_direction
+    _parse_face_selector = selection._parse_face_selector
+    _edge_parallel_to = selection._edge_parallel_to
+    _select_edges = selection._select_edges
+    _select_feature_edges = selection._select_feature_edges
+    _select_outline = selection._select_outline
+    _select_planar_face = selection._select_planar_face
+    _face_index = staticmethod(selection._face_index)
+    _parse_edge_indices = staticmethod(selection._parse_edge_indices)
+    _plane_point_size = staticmethod(selection._plane_point_size)
+    _part_bodies = body_kit._part_bodies
+    _body_box = body_kit._body_box
+    _body_overlap = body_kit._body_overlap
+    _overlap_of_copies = body_kit._overlap_of_copies
+    _component_box = body_kit._component_box
+    _part_box = body_kit._part_box
+    _solid_bodies = body_kit._solid_bodies
+    _body_volume = staticmethod(body_kit._body_volume)
+    _joined_box = staticmethod(body_kit._joined_box)
+    _extreme_point = staticmethod(body_kit._extreme_point)
+    _finish_feature = feature_kit._finish_feature
+    _extrude_sketch = feature_kit._extrude_sketch
+    _loft_section = feature_kit._loft_section
+    _origin_point = feature_kit._origin_point
+    _open_sketch_definer = feature_kit._open_sketch_definer
+    _define_sketch = feature_kit._define_sketch
+    _fix_sketch = feature_kit._fix_sketch
+    _sketch_closed_polygon = feature_kit._sketch_closed_polygon
+    _profile_corners = feature_kit._profile_corners
+    _draw_defined_polygon = feature_kit._draw_defined_polygon
+    _round_corners = feature_kit._round_corners
+    _radius_dimensions = feature_kit._radius_dimensions
+    _arc_count = feature_kit._arc_count
+    _open_face_sketch = feature_kit._open_face_sketch
+    _sketch_coords = feature_kit._sketch_coords
+    _plane_points_uv = feature_kit._plane_points_uv
+    _model_to_sketch_uv = feature_kit._model_to_sketch_uv
+    _open_sketch_on_face = feature_kit._open_sketch_on_face
+    _open_sketch_on_face_of = feature_kit._open_sketch_on_face_of
+    _sketch_circle_on_face = feature_kit._sketch_circle_on_face
+    _define_from_edges = feature_kit._define_from_edges
+    _sketch_polygon_on_face = feature_kit._sketch_polygon_on_face
+    _with_depth = staticmethod(feature_kit._with_depth)
+    _clean_polygon = staticmethod(feature_kit._clean_polygon)
+    _loft_start = staticmethod(feature_kit._loft_start)
+    _check_draft = staticmethod(feature_kit._check_draft)
+    _turned_points = staticmethod(feature_kit._turned_points)
+    _corner_groups = staticmethod(feature_kit._corner_groups)
+    _check_corner_radii = staticmethod(feature_kit._check_corner_radii)
+    _round_polyline = staticmethod(feature_kit._round_polyline)
+    _draw_polyline = staticmethod(feature_kit._draw_polyline)
+    _draw_circle = staticmethod(feature_kit._draw_circle)
+    _draw_centerline = staticmethod(feature_kit._draw_centerline)
+    _require_path_starts_along_x = staticmethod(feature_kit._require_path_starts_along_x)
+    _rib_material_reversed = staticmethod(feature_kit._rib_material_reversed)
+    _parse_thread_size = staticmethod(feature_kit._parse_thread_size)
+    _thread_minor_diameter = staticmethod(feature_kit._thread_minor_diameter)
+    _wizard_values = staticmethod(feature_kit._wizard_values)
