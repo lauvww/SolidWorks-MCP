@@ -379,6 +379,16 @@ stray drag in SolidWorks can change the part.
   (`list_sketch_relations`, `add_sketch_relation`, `add_sketch_dimension`)
   finish the job.
 
+- **Imported components, renamed**: `rename_component(name, new_name)` changes
+  an instance name in the tree; SolidWorks re-reads file names when "Update
+  component names when documents are replaced" is on, so an instance name only
+  survives a reload with that option off. To map imported temp parts to real
+  names, rename their files instead: `rename_component_file(component,
+  new_base, save=True)` or `rename_component_files({old: new, ...})` renames
+  the file behind each component, makes the tree name follow it and saves the
+  assembly (and its references) so the new names are on disk. The geometry
+  stays the imported body; only the file and tree names change.
+
 ## 5. 3D printing
 
 - Leave a gap of about 0.2-0.4 mm between printed parts that slide together,

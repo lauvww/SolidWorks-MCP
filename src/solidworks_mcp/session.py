@@ -1476,6 +1476,9 @@ class SolidWorksSession:
     insert_component = assemblies.components.insert_component
     list_components = assemblies.components.list_components
     delete_component = assemblies.components.delete_component
+    rename_component = assemblies.components.rename_component
+    rename_component_file = assemblies.components.rename_component_file
+    rename_component_files = assemblies.components.rename_component_files
     set_component_transform = assemblies.components.set_component_transform
 
     # assemblies/mates

@@ -11,7 +11,8 @@ try:
 except ImportError:  # off Windows the server still lists its tools
     pythoncom = win32com = win32gui = None
 from .. import binding
-from ..constants import SW_ADD_COMPONENT_CURRENT_CONFIG, SW_COMPONENT_LIGHTWEIGHT_STATES, SW_COMPONENT_SUPPRESSED, SW_DELETE_ABSORBED, SW_DOC_ASSEMBLY, SW_DOC_PART, SW_OPEN_DOC_SILENT
+from ..constants import (SW_ADD_COMPONENT_CURRENT_CONFIG, SW_COMPONENT_LIGHTWEIGHT_STATES, SW_COMPONENT_SUPPRESSED, SW_DELETE_ABSORBED, SW_DOC_ASSEMBLY, SW_DOC_PART, SW_EXT_REF_UPDATE_COMP_NAMES,
+                          SW_OPEN_DOC_SILENT, SW_SAVE_AS_OPTIONS_SAVE_REFERENCED, SW_SAVE_AS_OPTIONS_SILENT)
 from ..errors import SolidWorksError
 from ..units import deg_to_rad, m_to_mm, mm_to_m
 from ..runtime import _reads_only
@@ -64,6 +65,47 @@ async def replace_component(name: str, path: str, reattach_mates: bool = True) -
     path. Returns the new component (name, path, placement, bounding box).
     """
     return await _call(_session.replace_component, name, path, reattach_mates)
+
+
+@tool(domain="assemblies.components")
+async def rename_component(component: str, new_name: str, save: bool = False) -> dict:
+    """Rename a component instance in the assembly tree.
+
+    component: its name in list_components ('____________3-15', or the name
+    without the -N suffix while it is unique; 'Assem-1/Part-1' inside a
+    sub-assembly). new_name is the base name; SolidWorks adds the instance
+    suffix (-1). SolidWorks keeps the name only while "Update component names
+    when documents are replaced" is off; the tool turns it off for the rename.
+    save=True also saves the assembly while it is off, so the name persists
+    (and the assembly's current state is saved). Returns the old and new names.
+    """
+    return await _call(_session.rename_component, component, new_name, save)
+
+
+@tool(domain="assemblies.components")
+async def rename_component_file(component: str, new_name: str, save: bool = True) -> dict:
+    """Rename the FILE behind a component (an imported temp part becomes a named part).
+
+    SolidWorks' RenameDocument on the selected component; new_name is the new
+    file base name (an extension is ignored) and the tree name follows. With
+    save=True the assembly and its referenced documents are saved, which makes
+    the rename permanent on disk; with save=False it only holds in memory.
+    Returns the new tree name, the file path and whether the file exists.
+    """
+    return await _call(_session.rename_component_file, component, new_name, save)
+
+
+@tool(domain="assemblies.components")
+async def rename_component_files(renames: dict, save: bool = True) -> dict:
+    """Rename several component files at once (one save at the end).
+
+    renames: {old component name: new file base name}. Each is a RenameDocument
+    on the selected component; with save=True the assembly and its referenced
+    documents are saved once, making every rename permanent. Returns the renamed
+    entries, the failures and whether the files exist after saving. Use it to
+    map a batch of imported temp parts to named ones.
+    """
+    return await _call(_session.rename_component_files, renames, save)
 
 
 @tool(domain="assemblies.components")
@@ -371,6 +413,190 @@ def list_components(s) -> dict:
     comps = [s._component_entry(c) for c in s._components(asm)]
     return {"ok": True, "count": len(comps), "components": comps,
             "mates": [s._mate_entry(mate) for mate in s._mates()]}
+
+
+_RENAME_ERRORS = {
+    1: "unspecified internal error", 2: "invalid selection", 3: "not valid for drawings",
+    4: "no model loaded", 5: "component not resolved", 6: "lightweight component",
+    7: "routing component", 8: "a file with that name already exists",
+    9: "invalid characters in the name", 10: "invalid virtual component",
+    11: "name too long", 12: "document name in use", 13: "pending name already in use",
+    14: "read-only document", 15: "document not saved", 16: "virtual component",
+    17: "not allowed with PDM", 18: "Toolbox component", 19: "patterned component",
+}
+
+
+def _select_component(s, model, comp) -> None:
+    model.ClearSelection2(True)
+    selmgr = binding.wrap(model.SelectionManager, s._mod.ISelectionMgr)
+    if not comp.Select4(False, selmgr.CreateSelectData(), False):
+        raise SolidWorksError(f"Could not select component '{comp.Name2}'.")
+
+
+def _clean_short_name(value, what: str) -> str:
+    name = str(value or "").strip()
+    if not name:
+        raise SolidWorksError(f"Give the new {what} name.")
+    if "/" in name or "\\" in name:
+        raise SolidWorksError(f"The new {what} name must be a plain name, not a path (got '{name}').")
+    stem, extension = os.path.splitext(name)
+    if extension.lower() in (".sldprt", ".sldasm"):
+        name = stem
+    return name
+
+
+def rename_component(s, component: str, new_name: str, save: bool = False) -> dict:
+    """Rename a component instance in the assembly tree (IComponent2.Name2).
+
+    component: its name in list_components ('Bracket-1', 'Bracket' while there
+    is one, or 'Assem-1/Part-1' inside a sub-assembly). new_name is the base
+    name; SolidWorks adds the instance suffix (-1). SolidWorks keeps the name
+    only while System Options > External References > "Update component names
+    when documents are replaced" is off; SolidWorks re-reads the file name when
+    that option is on, so an instance name does not survive a reload with it on.
+    The tool turns it off for the rename. save=True also saves the assembly now.
+    For names that follow the files (imported parts mapped to Chinese names),
+    use rename_component_file(s) instead.
+    """
+    model = s._require_model()
+    asm = s._require_assembly()
+    comp = s._component_by_name(asm, component)
+    name = _clean_short_name(new_name, "component")
+    sw = s._ensure()
+    previous = sw.GetUserPreferenceToggle(SW_EXT_REF_UPDATE_COMP_NAMES)
+    sw.SetUserPreferenceToggle(SW_EXT_REF_UPDATE_COMP_NAMES, False)
+    saved = False
+    try:
+        _select_component(s, model, comp)
+        before = comp.Name2
+        comp.Name2 = name
+        after = comp.Name2
+        if save:
+            raw = model.Save3(SW_SAVE_AS_OPTIONS_SILENT, 0, 0)
+            if isinstance(raw, tuple):
+                saved = bool(raw[0])
+                errors = int(raw[1] or 0) if len(raw) > 1 else 0
+            else:
+                saved, errors = bool(raw), 0
+            if not saved or errors:
+                raise SolidWorksError(
+                    f"SolidWorks could not save the assembly after renaming (errors {errors}); "
+                    "the new name is in memory only.")
+    finally:
+        try:
+            sw.SetUserPreferenceToggle(SW_EXT_REF_UPDATE_COMP_NAMES, previous)
+        except pythoncom.com_error:
+            pass
+        model.ClearSelection2(True)
+    if not after.lower().startswith(name.lower() + "-"):
+        raise SolidWorksError(f"SolidWorks did not rename '{before}' to '{name}' (now '{after}').")
+    model.ForceRebuild3(False)
+    return {"ok": True, "old": before, "new": after, "saved": saved,
+            "components": [c.Name2 for c in s._components(asm)]}
+
+
+def _rename_component_file(s, model, comp, new_name: str) -> dict:
+    """Rename one component's file provisionally (RenameDocument); returns its result."""
+    base = _clean_short_name(new_name, "file")
+    _select_component(s, model, comp)
+    status = binding.wrap(model.Extension, s._mod.IModelDocExtension).RenameDocument(base)
+    if status:
+        raise SolidWorksError(
+            f"SolidWorks could not rename the file of '{comp.Name2}' to '{base}': "
+            f"{_RENAME_ERRORS.get(int(status), f'status {status}')}.")
+    return {"component": comp.Name2, "path": comp.GetPathName(), "new_base": base}
+
+
+def _save_with_references(s, model) -> dict:
+    """Save the assembly and its referenced documents (makes renames permanent)."""
+    raw = model.Save3(SW_SAVE_AS_OPTIONS_SILENT | SW_SAVE_AS_OPTIONS_SAVE_REFERENCED, 0, 0)
+    if isinstance(raw, tuple):
+        saved = bool(raw[0])
+        errors = int(raw[1] or 0) if len(raw) > 1 else 0
+        warnings = int(raw[2] or 0) if len(raw) > 2 else 0
+    else:
+        saved, errors, warnings = bool(raw), 0, 0
+    if not saved or errors:
+        raise SolidWorksError(
+            f"The rename is provisional but saving the assembly failed (errors {errors}, "
+            f"warnings {warnings}); save it in SolidWorks to make the new file names permanent.")
+    return {"saved": True, "errors": errors, "warnings": warnings}
+
+
+def rename_component_file(s, component: str, new_name: str, save: bool = True) -> dict:
+    """Rename the FILE behind a component (the imported temp part becomes a named part).
+
+    SolidWorks' RenameDocument on the selected component; new_name is the new
+    file base name (an extension is ignored), the tree name follows. With
+    save=True the assembly and its referenced documents are saved, which is what
+    makes the rename permanent on disk: otherwise it only holds in memory.
+    component: its name in list_components. Returns the new tree name, file path
+    and whether it was saved.
+    """
+    model = s._require_model()
+    asm = s._require_assembly()
+    comp = s._component_by_name(asm, component)
+    before = comp.Name2
+    sw = s._ensure()
+    previous = sw.GetUserPreferenceToggle(SW_EXT_REF_UPDATE_COMP_NAMES)
+    # keep the tree name following the file name during the rename and the save
+    sw.SetUserPreferenceToggle(SW_EXT_REF_UPDATE_COMP_NAMES, True)
+    try:
+        renamed = _rename_component_file(s, model, comp, new_name)
+        result = {"ok": True, "old": before, "new": comp.Name2, "path": comp.GetPathName(),
+                  "new_base": renamed["new_base"]}
+        if save:
+            result.update(_save_with_references(s, model))
+            result["exists"] = os.path.isfile(comp.GetPathName())
+    finally:
+        try:
+            sw.SetUserPreferenceToggle(SW_EXT_REF_UPDATE_COMP_NAMES, previous)
+        except pythoncom.com_error:
+            pass
+        model.ClearSelection2(True)
+    return result
+
+
+def rename_component_files(s, renames, save: bool = True) -> dict:
+    """Rename several component files in one go (one save at the end).
+
+    renames: {old component name: new file base name} or [[old, new], ...].
+    Each is RenameDocument on the selected component; with save=True the
+    assembly and its referenced documents are saved once, making every rename
+    permanent. Returns one entry per component, and any that failed.
+    """
+    model = s._require_model()
+    asm = s._require_assembly()
+    pairs = list(renames.items()) if isinstance(renames, dict) else [tuple(pair) for pair in renames or ()]
+    if not pairs:
+        raise SolidWorksError("Give renames as {old: new} or [[old, new], ...].")
+    sw = s._ensure()
+    previous = sw.GetUserPreferenceToggle(SW_EXT_REF_UPDATE_COMP_NAMES)
+    sw.SetUserPreferenceToggle(SW_EXT_REF_UPDATE_COMP_NAMES, True)
+    done, failed = [], []
+    try:
+        for old, new in pairs:
+            try:
+                comp = s._component_by_name(asm, old)
+                before = comp.Name2
+                renamed = _rename_component_file(s, model, comp, new)
+                done.append({"old": before, "new": comp.Name2, "path": comp.GetPathName(),
+                             "new_base": renamed["new_base"]})
+            except SolidWorksError as exc:
+                failed.append({"old": old, "error": str(exc)})
+        model.ClearSelection2(True)
+        result = {"ok": not failed, "renamed": done, "failed": failed, "saved": False}
+        if save and done:
+            result.update(_save_with_references(s, model))
+            result["saved"] = True
+            for entry in done:
+                entry["exists"] = os.path.isfile(entry["path"])
+    finally:
+        try:
+            sw.SetUserPreferenceToggle(SW_EXT_REF_UPDATE_COMP_NAMES, previous)
+        except pythoncom.com_error:
+            pass
+    return result
 
 
 def delete_component(s, component: str) -> dict:

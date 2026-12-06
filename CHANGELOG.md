@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. This project follows
 [Semantic Versioning](https://semver.org/).
 
+## [0.30.0] — 2026-12-06
+
+### Added
+- `rename_component(component, new_name, save=False)` renames a component
+  instance in the assembly tree (IComponent2.Name2), by instance name or the
+  unambiguous part name. It turns off the external-references option that makes
+  SolidWorks re-read file names, so the instance name can persist; with
+  save=True the assembly is saved too.
+- `rename_component_file(component, new_name, save=True)` renames the file
+  behind a component (IModelDocExtension.RenameDocument) and saves the assembly
+  with its references, so an imported temp part becomes a named part and the
+  tree name follows it.
+- `rename_component_files(renames, save=True)` does the same for a
+  {old: new} batch with one save, for mapping many imported parts at once.
+
+### Notes
+- Instance names are ignored on reload while System Options > External
+  References > "Update component names when documents are replaced" is on;
+  file renames force it on so the tree name follows the file.
+- Renaming a file does not make the geometry native; it stays the imported
+  body, now under a real name.
+
 ## [0.29.0] — 2026-12-06
 
 ### Changed (refactor, no behaviour change)
